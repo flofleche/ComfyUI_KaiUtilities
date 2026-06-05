@@ -1,4 +1,5 @@
 import json
+import os
 
 import folder_paths
 
@@ -63,3 +64,98 @@ class KaiCivitaiLoRALoader(LoraLoader):
             civitai_json = json.dumps(cache)
 
         return (model_out, clip_out, trigger_words, civitai_json)
+
+
+class TextLineCount:
+    """Count the number of lines in a multiline text input."""
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "text": ("STRING", {"multiline": True}),
+            }
+        }
+
+    RETURN_TYPES = ("INT",)
+    RETURN_NAMES = ("count",)
+    FUNCTION = "count_lines"
+    CATEGORY = "KaiUtilities/text"
+
+    def count_lines(self, text):
+        if not text:
+            return (0,)
+        count = text.count("\n") + 1
+        return (count,)
+
+
+class SaveAudioSilent:
+    """Save audio without being a terminal output node. For use inside for-loops."""
+
+    def __init__(self):
+        self.output_dir = folder_paths.get_output_directory()
+        self.type = "output"
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "audio": ("AUDIO",),
+                "filename_prefix": ("STRING", {"default": "audio"}),
+            },
+            "optional": {
+                "index": ("INT", {"default": 0, "min": 0, "max": 999999}),
+            },
+        }
+
+    RETURN_TYPES = ("AUDIO",)
+    RETURN_NAMES = ("audio",)
+    FUNCTION = "save_audio"
+    CATEGORY = "KaiUtilities/audio"
+
+    def save_audio(self, audio, filename_prefix, index=0):
+        if audio is None:
+            print("[SaveAudioSilent] WARNING: audio input is None, skipping save")
+            return (audio,)
+
+        # Extract waveform and sample_rate — handle multiple dict key conventions
+        # Use explicit None checks (not "or") because tensors are not bool-safe
+        waveform = audio.get("waveform")
+        if waveform is None:
+            waveform = audio.get("samples")
+        if waveform is None:
+            waveform = audio.get("data")
+        sample_rate = audio.get("sample_rate")
+        if sample_rate is None:
+            sample_rate = audio.get("sr")
+        if sample_rate is None:
+            sample_rate = audio.get("sampling_rate")
+        if sample_rate is None:
+            sample_rate = 44100
+
+        if waveform is None:
+            print(f"[SaveAudioSilent] WARNING: no waveform found in audio dict keys={list(audio.keys())}, skipping save")
+            return (audio,)
+
+        try:
+            import torchaudio
+
+            # Resolve output path with auto-incrementing counter
+            full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+                filename_prefix, self.output_dir, 0, 0
+            )
+            os.makedirs(full_output_folder, exist_ok=True)
+            full_path = os.path.join(full_output_folder, f"{filename}_{counter:05d}_.wav")
+
+            # waveform: [batch, channels, samples] -> [channels, samples] for torchaudio
+            wav = waveform.cpu()
+            if wav.dim() == 3:
+                wav = wav.squeeze(0)
+            torchaudio.save(full_path, wav, int(sample_rate))
+
+            print(f"[SaveAudioSilent] Saved: {full_path}")
+        except Exception as e:
+            print(f"[SaveAudioSilent] ERROR saving audio: {e}")
+            raise
+
+        return (audio,)

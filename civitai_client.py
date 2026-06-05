@@ -25,6 +25,7 @@ def get_session() -> aiohttp.ClientSession:
         _session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=get_timeout()),
             trust_env=True,
+            headers={"Accept-Encoding": "gzip, deflate"},
         )
     return _session
 

@@ -13,10 +13,18 @@ from .cache_manager import cache_manager
 WEB_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend")
 
 # Node exports -- required for ComfyUI to discover this node
-from .nodes import KaiCivitaiLoRALoader
+from .nodes import KaiCivitaiLoRALoader, TextLineCount, SaveAudioSilent
 
-NODE_CLASS_MAPPINGS = {"KaiCivitaiLoRALoader": KaiCivitaiLoRALoader}
-NODE_DISPLAY_NAME_MAPPINGS = {"KaiCivitaiLoRALoader": "Kai Civitai LoRA Loader"}
+NODE_CLASS_MAPPINGS = {
+    "KaiCivitaiLoRALoader": KaiCivitaiLoRALoader,
+    "TextLineCount": TextLineCount,
+    "SaveAudioSilent": SaveAudioSilent,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "KaiCivitaiLoRALoader": "Kai Civitai LoRA Loader",
+    "TextLineCount": "Text Line Count",
+    "SaveAudioSilent": "Save Audio (Silent)",
+}
 
 __all__ = [
     "NODE_CLASS_MAPPINGS",
