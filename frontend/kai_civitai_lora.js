@@ -6,5 +6,7 @@ registerCivitaiPanel({
     nodeName: "KaiCivitaiLoRALoader",
     widgetName: "lora_name",
     fetchUrl: "/kai/civitai/fetch",
+    peekUrl: "/kai/civitai/peek",
+    hashStatusUrl: "/kai/civitai/hash-status",
     fetchBodyKey: "lora_name",
 });

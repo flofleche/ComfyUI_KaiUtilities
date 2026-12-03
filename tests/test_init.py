@@ -104,8 +104,48 @@ class TestNormalizeCivitaiResponse:
         result = _normalize_civitai_response(raw, "hash123")
         assert result["description"] == "Version-level description"
 
-    def test_nsfw_uses_boolean_field(self):
-        """nsfw is a boolean on image objects, not nsfwLevel."""
+    def test_nsfw_prefers_nsfw_level(self):
+        """nsfwLevel bitmask: PG=1, PG13=2, R=4, X=8, XXX=16, Blocked=32, unrated=0.
+        Only Mature (R) and above count as NSFW; PG13/Soft must not be blurred."""
+        raw = {
+            "name": "NSFW Test",
+            "trainedWords": [],
+            "model": {},
+            "images": [
+                {"url": "https://civitai.com/a.jpg", "nsfwLevel": 0},
+                {"url": "https://civitai.com/b.jpg", "nsfwLevel": 1},
+                {"url": "https://civitai.com/c.jpg", "nsfwLevel": 2},
+                {"url": "https://civitai.com/d.jpg", "nsfwLevel": 4},
+                {"url": "https://civitai.com/e.jpg", "nsfwLevel": 8},
+                {"url": "https://civitai.com/f.jpg", "nsfwLevel": 16},
+                {"url": "https://civitai.com/g.jpg", "nsfwLevel": 32},
+            ],
+            "files": [],
+        }
+        result = _normalize_civitai_response(raw, "hash123")
+        flags = [im["nsfw"] for im in result["images"]]
+        assert flags == [False, False, False, True, True, True, True]
+
+    def test_nsfw_level_string_form(self):
+        """The /api/v1/images endpoint returns nsfwLevel as a string."""
+        raw = {
+            "name": "NSFW Test",
+            "trainedWords": [],
+            "model": {},
+            "images": [
+                {"url": "https://civitai.com/a.jpg", "nsfwLevel": "None"},
+                {"url": "https://civitai.com/b.jpg", "nsfwLevel": "Soft"},
+                {"url": "https://civitai.com/c.jpg", "nsfwLevel": "Mature"},
+                {"url": "https://civitai.com/d.jpg", "nsfwLevel": "X"},
+            ],
+            "files": [],
+        }
+        result = _normalize_civitai_response(raw, "hash123")
+        flags = [im["nsfw"] for im in result["images"]]
+        assert flags == [False, False, True, True]
+
+    def test_nsfw_falls_back_to_boolean_field(self):
+        """Legacy responses without nsfwLevel use the boolean nsfw field."""
         raw = {
             "name": "NSFW Test",
             "trainedWords": [],

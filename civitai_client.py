@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
+import json
 import os
+import threading
 
 import aiohttp
 
@@ -8,6 +10,56 @@ from .config import get_proxy_url, get_timeout
 
 # Module-level in-memory hash cache: filepath:mtime -> hash
 _hash_cache: dict[str, str] = {}
+
+# Disk-persisted hash map so the first lookup after a restart is also instant
+# (hashing a multi-GB checkpoint is the slow part; this avoids repeating it).
+_HASH_DISK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "hashes.json")
+_disk_hashes: dict[str, str] | None = None
+_disk_hashes_lock = threading.Lock()
+
+
+def _load_disk_hashes() -> dict[str, str]:
+    try:
+        with open(_HASH_DISK_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_disk_hashes(hashes: dict[str, str]) -> None:
+    try:
+        os.makedirs(os.path.dirname(_HASH_DISK_PATH), exist_ok=True)
+        tmp = _HASH_DISK_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(hashes, f)
+        os.replace(tmp, _HASH_DISK_PATH)
+    except OSError:
+        pass
+
+
+def _hash_cached(path: str) -> str:
+    """SHA256 of a file, cached in memory and on disk (keyed by path:mtime)."""
+    global _disk_hashes
+    mtime = os.path.getmtime(path)
+    key = f"{path}:{mtime}"
+    if key in _hash_cache:
+        return _hash_cache[key]
+    with _disk_hashes_lock:
+        if _disk_hashes is None:
+            _disk_hashes = _load_disk_hashes()
+        if key in _disk_hashes:
+            _hash_cache[key] = _disk_hashes[key]
+            return _disk_hashes[key]
+    file_hash = _hash_file(path)
+    _hash_cache[key] = file_hash
+    with _disk_hashes_lock:
+        if _disk_hashes is None:
+            _disk_hashes = _load_disk_hashes()
+        if _disk_hashes.get(key) != file_hash:
+            _disk_hashes[key] = file_hash
+            _save_disk_hashes(_disk_hashes)
+    return file_hash
 
 # Shared aiohttp session
 _session: aiohttp.ClientSession | None = None
@@ -35,32 +87,35 @@ def _hash_file(path: str) -> str:
     """Shared SHA256 hashing logic (synchronous)."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
+        # 4 MB chunks: large model files (multi-GB checkpoints) must not pay a
+        # syscall per 8 KB — that made cache peeks take seconds on first load
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
+def is_hash_cached(path: str) -> bool:
+    """True if the file's SHA256 is already known (memory or disk map) — i.e. the
+    full hash does NOT need to run. Never computes."""
+    global _disk_hashes
+    mtime = os.path.getmtime(path)
+    key = f"{path}:{mtime}"
+    if key in _hash_cache:
+        return True
+    with _disk_hashes_lock:
+        if _disk_hashes is None:
+            _disk_hashes = _load_disk_hashes()
+        return key in _disk_hashes
+
+
 def compute_file_hash_sync(path: str) -> str:
     """Compute SHA256 synchronously. Used by node execution path (runs in worker thread)."""
-    mtime = os.path.getmtime(path)
-    cache_key = f"{path}:{mtime}"
-    if cache_key in _hash_cache:
-        return _hash_cache[cache_key]
-    file_hash = _hash_file(path)
-    _hash_cache[cache_key] = file_hash
-    return file_hash
+    return _hash_cached(path)
 
 
 async def compute_file_hash(path: str) -> str:
-    """Compute SHA256 asynchronously. Uses in-memory cache."""
-    mtime = os.path.getmtime(path)
-    cache_key = f"{path}:{mtime}"
-    if cache_key in _hash_cache:
-        return _hash_cache[cache_key]
-
-    file_hash = await asyncio.to_thread(_hash_file, path)
-    _hash_cache[cache_key] = file_hash
-    return file_hash
+    """Compute SHA256 asynchronously. Uses in-memory + disk cache."""
+    return await asyncio.to_thread(_hash_cached, path)
 
 
 async def fetch_model_by_hash(file_hash: str) -> dict:

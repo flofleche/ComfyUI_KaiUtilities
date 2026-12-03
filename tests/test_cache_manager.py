@@ -41,24 +41,15 @@ class TestCacheManager:
         assert result is None
         assert not os.path.exists(cache_path)
 
-    def test_is_stale_expired(self, manager):
-        old_time = time.time() - (8 * 24 * 3600)  # 8 days ago
+    def test_is_stale_never_expires(self, manager):
+        """Cache entries are never stale by age; only a manual Refresh refetches."""
+        old_time = time.time() - (365 * 24 * 3600)  # 1 year ago
         data = {"fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_time))}
-        assert manager.is_stale(data) is True
-
-    def test_is_stale_fresh(self, manager):
-        recent_time = time.time() - (1 * 24 * 3600)  # 1 day ago
-        data = {"fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(recent_time))}
         assert manager.is_stale(data) is False
 
     def test_is_stale_no_fetched_at(self, manager):
         data = {"name": "No timestamp"}
-        assert manager.is_stale(data) is True
-
-    def test_is_stale_naive_datetime(self, manager):
-        old_time = time.time() - (8 * 24 * 3600)
-        data = {"fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(old_time))}
-        assert manager.is_stale(data) is True
+        assert manager.is_stale(data) is False
 
     def test_clear_cache_deletes_files(self, manager):
         data = {"hash": "xyz"}

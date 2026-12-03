@@ -50,6 +50,31 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Bump when the normalized cache schema changes, so old entries are refetched once.
+CACHE_SCHEMA = 3
+
+# Civitai NsfwLevel bitmask (src/server/common/enums.ts): PG=1, PG13=2, R=4, X=8,
+# XXX=16, Blocked=32, unrated=0. Blur only Mature (R) and above — PG13/"Soft"
+# is teen-appropriate, not NSFW.
+_NSFW_LEVEL_MIN = 4
+_NSFW_LEVEL_STRINGS = {"mature", "r", "x", "xxx", "blocked"}
+
+
+def _image_nsfw(img: dict) -> bool:
+    """Per-image NSFW flag. The model-versions API returns nsfwLevel as an int;
+    the images endpoint returns it as a string ("None"/"Soft"/"Mature"/"X").
+    Older responses only had the boolean nsfw field, used here as fallback."""
+    level = img.get("nsfwLevel")
+    if level is not None:
+        if isinstance(level, str):
+            return level.strip().lower() in _NSFW_LEVEL_STRINGS
+        try:
+            return int(level) >= _NSFW_LEVEL_MIN
+        except (TypeError, ValueError):
+            pass
+    return bool(img.get("nsfw", False))
+
+
 _VIDEO_EXT_RE = re.compile(r"\.(mp4|m4v|webm|ogv|mov)(\?|#|$)", re.IGNORECASE)
 _VIDEO_CONTENT_TYPES = {
     "mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm",
@@ -100,7 +125,7 @@ def _normalize_civitai_response(raw: dict, file_hash: str) -> dict:
             "url": img.get("url", ""),
             "local_path": None,
             "type": img.get("type", "image"),
-            "nsfw": bool(img.get("nsfw", False)),
+            "nsfw": _image_nsfw(img),
         })
 
     # Find matching file info for download URL (try uppercase SHA256, then lowercase)
@@ -118,6 +143,7 @@ def _normalize_civitai_response(raw: dict, file_hash: str) -> dict:
     trained_words = raw.get("trainedWords") or []
 
     return {
+        "schema": CACHE_SCHEMA,
         "hash": file_hash,
         "modelId": raw.get("modelId"),
         "name": raw.get("name", ""),
@@ -134,7 +160,9 @@ def _normalize_civitai_response(raw: dict, file_hash: str) -> dict:
 
 
 async def _do_fetch(lora_path: str, file_hash: str, force: bool = False) -> dict:
-    """Core fetch logic: check cache -> fetch Civitai -> download images -> cache."""
+    """Core fetch logic. Cache always wins: with force=False any disk cache is
+    returned as-is (no age limit, no schema gate). Only force=True — the
+    frontend Refresh button — hits the Civitai API and rewrites the cache."""
     if not force:
         cached = cache_manager.read_cache(file_hash)
         if cached is not None:
@@ -149,6 +177,7 @@ async def _do_fetch(lora_path: str, file_hash: str, force: bool = False) -> dict
         # Only cache placeholder for 404/not-found to avoid repeated 404s
         if e.status == 404:
             placeholder = {
+                "schema": CACHE_SCHEMA,
                 "hash": file_hash,
                 "error": _err_msg(e),
                 "fetched_at": _now_iso(),
@@ -252,6 +281,72 @@ async def _fetch_handler(request, category: str, body_key: str):
     return web.json_response(result)
 
 
+async def _peek_handler(request, category: str, body_key: str):
+    """Return cached metadata for a model file WITHOUT any internet call, so the
+    frontend can show "Retrieving from cache" before a real fetch starts."""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"exists": False}, status=400)
+
+    file_name = body.get(body_key)
+    if not file_name:
+        return web.json_response({"exists": False}, status=400)
+    if file_name not in folder_paths.get_filename_list(category):
+        return web.json_response({"exists": False}, status=400)
+    try:
+        file_path = folder_paths.get_full_path_or_raise(category, file_name)
+        file_hash = await compute_file_hash(file_path)
+    except Exception:
+        return web.json_response({"exists": False}, status=400)
+
+    cached = cache_manager.read_cache(file_hash)
+    if cached is None:
+        return web.json_response({"exists": False})
+    return web.json_response({"exists": True, "data": cached})
+
+
+async def _hash_status_handler(request, category: str, body_key: str):
+    """Report whether the file's SHA256 is already cached (no hashing). Lets the
+    frontend show a dedicated "hashing" hint only when a full hash will run."""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"cached": False}, status=400)
+    file_name = body.get(body_key)
+    if not file_name or file_name not in folder_paths.get_filename_list(category):
+        return web.json_response({"cached": False}, status=400)
+    try:
+        file_path = folder_paths.get_full_path_or_raise(category, file_name)
+    except Exception:
+        return web.json_response({"cached": False}, status=400)
+    from .civitai_client import is_hash_cached
+    try:
+        return web.json_response({"cached": is_hash_cached(file_path)})
+    except OSError:
+        return web.json_response({"cached": False}, status=400)
+
+
+async def hash_status_civitai_info(request):
+    """POST /kai/civitai/hash-status — body: {"lora_name": ...}"""
+    return await _hash_status_handler(request, "loras", "lora_name")
+
+
+async def hash_status_civitai_diffusion_info(request):
+    """POST /kai/civitai/diffusion/hash-status — body: {"unet_name": ...}"""
+    return await _hash_status_handler(request, "diffusion_models", "unet_name")
+
+
+async def peek_civitai_info(request):
+    """POST /kai/civitai/peek — body: {"lora_name": ...}"""
+    return await _peek_handler(request, "loras", "lora_name")
+
+
+async def peek_civitai_diffusion_info(request):
+    """POST /kai/civitai/diffusion/peek — body: {"unet_name": ...}"""
+    return await _peek_handler(request, "diffusion_models", "unet_name")
+
+
 async def fetch_civitai_info(request):
     """POST /kai/civitai/fetch — body: {"lora_name": ..., "force": bool}"""
     return await _fetch_handler(request, "loras", "lora_name")
@@ -317,5 +412,9 @@ except Exception:
 if PromptServer is not None and getattr(PromptServer, "instance", None) is not None:
     PromptServer.instance.routes.post("/kai/civitai/fetch")(fetch_civitai_info)
     PromptServer.instance.routes.post("/kai/civitai/diffusion/fetch")(fetch_civitai_diffusion_info)
+    PromptServer.instance.routes.post("/kai/civitai/peek")(peek_civitai_info)
+    PromptServer.instance.routes.post("/kai/civitai/diffusion/peek")(peek_civitai_diffusion_info)
+    PromptServer.instance.routes.post("/kai/civitai/hash-status")(hash_status_civitai_info)
+    PromptServer.instance.routes.post("/kai/civitai/diffusion/hash-status")(hash_status_civitai_diffusion_info)
     PromptServer.instance.routes.get("/kai/civitai/cache/{hash}")(get_cache)
     PromptServer.instance.routes.get("/kai/civitai/image/{hash}/{index}")(get_image)

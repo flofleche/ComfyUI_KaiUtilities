@@ -45,13 +45,22 @@ export function registerCivitaiPanel(opts) {
             this.civitai_image_index = o.civitai_image_index || 0;
             this.civitai_json_expanded = o.civitai_json_expanded || false;
             this.civitai_nsfw_unblurred = {};
+            this.civitai_nsfw_blur = o.civitai_nsfw_blur !== false;
+            const afToggle = this.widgets?.find(w => w.name === "auto-fetch on switch");
+            if (afToggle) this.civitai_autoFetch = !!afToggle.value;
             updateButtonLabel(this);
+            // Auto-display from disk cache on load; never auto-fetch from the internet.
+            // Deferred: onConfigure can fire before onNodeCreated, when widgets
+            // may not exist yet.
+            if (!this.civitai_cache) setTimeout(() => autoLoadCache(this, opts), 0);
             if (this.civitai_domWidget) updatePreviewContent(this);
         };
 
         const onRemoved = nodeType.prototype.onRemoved;
         nodeType.prototype.onRemoved = function() {
-            if (this.civitai_abortController) this.civitai_abortController.abort();
+            if (this.civitai_abortControllers) {
+                for (const c of this.civitai_abortControllers) c.abort();
+            }
             if (this.civitai_cache?.hash) {
                 const h = this.civitai_cache.hash;
                 for (let i = _imageCacheKeys.length - 1; i >= 0; i--) {
@@ -69,9 +78,20 @@ export function registerCivitaiPanel(opts) {
 function addCivitaiWidgets(node, opts) {
     node.civitai_cache = null;
     node.civitai_image_index = 0;
-    node.civitai_loading = false;
+    node.civitai_loadingCount = 0;
+    node.civitai_abortControllers = new Set();
     node.civitai_nsfw_unblurred = {};
     node.civitai_json_expanded = false;
+    node.civitai_nsfw_blur = true;
+
+    // Main switch at the top of the widget list: when ON, changing the model
+    // starts a fetch automatically (disk cache first, then Civitai internet).
+    // In-flight fetches are never aborted on switch and always land in the cache.
+    node.civitai_autoFetch = node.civitai_autoFetch ?? false;
+    const autoFetchToggle = node.addWidget("toggle", "auto-fetch on switch", node.civitai_autoFetch, (v) => {
+        node.civitai_autoFetch = v;
+    });
+    node.widgets.unshift(autoFetchToggle);
 
     // Fetch / Refresh button
     node.civitai_button = node.addWidget("button", "fetch", "Fetch Civitai Info", () => {
@@ -99,6 +119,13 @@ function addCivitaiWidgets(node, opts) {
                 node.civitai_nsfw_unblurred = {};
                 updateButtonLabel(node);
                 updatePreviewContent(node);
+                // Auto-display the newly selected model if it has a disk cache.
+                // With "auto-fetch on switch" ON, go further and fetch from
+                // Civitai on a cache miss. Either way, any in-flight fetch for
+                // the previous model keeps running in the background and still
+                // gets cached.
+                if (node.civitai_autoFetch) doFetch(node, false, opts);
+                else autoLoadCache(node, opts);
             }
         };
     }
@@ -107,11 +134,32 @@ function addCivitaiWidgets(node, opts) {
     const domContainer = document.createElement("div");
     domContainer.style.cssText = "margin:4px 0;";
 
+    // Transient fetch status hint: "Fetching..." while the job runs, a red error
+    // message if the network call fails, a short confirmation on success
+    const statusEl = document.createElement("div");
+    statusEl.style.cssText = "display:none;font:11px sans-serif;padding:2px;color:#888;";
+    domContainer.appendChild(statusEl);
+
     // Base generation model line (Civitai "baseModel", e.g. SDXL 1.0, Pony, Flux.1 D) — first line, above triggers
+    const modelRow = document.createElement("div");
+    modelRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
     const modelEl = document.createElement("div");
     modelEl.style.cssText =
         "display:none;color:#aaa;font:11px sans-serif;padding:2px 2px;word-break:break-word;";
-    domContainer.appendChild(modelEl);
+    modelRow.appendChild(modelEl);
+
+    // Direct link to the Civitai model/LoRA page, opened in a new tab
+    const modelLink = document.createElement("a");
+    modelLink.textContent = "View on Civitai";
+    modelLink.target = "_blank";
+    modelLink.rel = "noopener noreferrer";
+    modelLink.style.cssText =
+        "display:none;color:#6cb6ff;font:11px sans-serif;padding:2px;white-space:nowrap;" +
+        "text-decoration:underline;cursor:pointer;";
+    modelLink.addEventListener("pointerdown", (e) => e.stopPropagation());
+    modelRow.appendChild(modelLink);
+
+    domContainer.appendChild(modelRow);
 
     // Triggers header row: label on the left, Copy button on the top right
     const triggersHeader = document.createElement("div");
@@ -188,6 +236,40 @@ function addCivitaiWidgets(node, opts) {
         el.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
     }
 
+    // Global NSFW controls: blur on/off for the whole carousel + reset link to
+    // re-overlay every image the user has revealed by clicking.
+    const nsfwBar = document.createElement("div");
+    nsfwBar.style.cssText =
+        "display:none;align-items:center;gap:8px;font:11px sans-serif;color:#888;" +
+        "padding:2px 2px;user-select:none;";
+    nsfwBar.addEventListener("pointerdown", (e) => e.stopPropagation());
+
+    const blurLabel = document.createElement("label");
+    blurLabel.style.cssText = "display:flex;align-items:center;gap:4px;cursor:pointer;";
+    const blurToggle = document.createElement("input");
+    blurToggle.type = "checkbox";
+    blurToggle.checked = node.civitai_nsfw_blur !== false;
+    blurToggle.addEventListener("change", () => {
+        node.civitai_nsfw_blur = blurToggle.checked;
+        updatePreviewContent(node);
+    });
+    blurLabel.appendChild(blurToggle);
+    blurLabel.appendChild(document.createTextNode("NSFW blur"));
+    nsfwBar.appendChild(blurLabel);
+
+    const resetOverlays = document.createElement("span");
+    resetOverlays.textContent = "reset overlays";
+    resetOverlays.title = "Re-apply the NSFW overlay on all revealed images";
+    resetOverlays.style.cssText = "color:#6cb6ff;cursor:pointer;text-decoration:underline;";
+    resetOverlays.addEventListener("click", (e) => {
+        e.stopPropagation();
+        node.civitai_nsfw_unblurred = {};
+        updatePreviewContent(node);
+    });
+    nsfwBar.appendChild(resetOverlays);
+
+    domContainer.appendChild(nsfwBar);
+
     // Preview area
     const preview = document.createElement("div");
     preview.style.cssText =
@@ -254,7 +336,7 @@ function addCivitaiWidgets(node, opts) {
         } else if (imgs.length > 1 && mx > rect.width - 30) {
             node.civitai_image_index = (i + 1) % imgs.length;
             updatePreviewContent(node);
-        } else if (imgs[i]?.nsfw && !node.civitai_nsfw_unblurred[i]) {
+        } else if (node.civitai_nsfw_blur !== false && imgs[i]?.nsfw && !node.civitai_nsfw_unblurred[i]) {
             node.civitai_nsfw_unblurred[i] = true;
             updatePreviewContent(node);
         } else {
@@ -263,7 +345,9 @@ function addCivitaiWidgets(node, opts) {
     });
 
     // Store refs
+    node.civitai_statusEl = statusEl;
     node.civitai_modelEl = modelEl;
+    node.civitai_modelLinkEl = modelLink;
     node.civitai_triggersHeaderEl = triggersHeader;
     node.civitai_copyAllBtnEl = copyAllBtn;
     node.civitai_triggersEl = triggersEl;
@@ -275,6 +359,9 @@ function addCivitaiWidgets(node, opts) {
     node.civitai_previewImg = img;
     node.civitai_previewVideo = video;
     node.civitai_previewNsfw = nsfw;
+    node.civitai_nsfwBar = nsfwBar;
+    node.civitai_nsfwBlurToggle = blurToggle;
+    node.civitai_nsfwReset = resetOverlays;
     node.civitai_previewPagination = pagination;
     node.civitai_previewArrowL = arrowL;
     node.civitai_previewArrowR = arrowR;
@@ -288,51 +375,188 @@ function addCivitaiWidgets(node, opts) {
     // Populate with cached data restored from workflow (onConfigure fires before onNodeCreated)
     updatePreviewContent(node);
 
+    // If a model is already selected (fresh node or restored workflow), auto-display
+    // its disk cache — no internet, no button click needed
+    autoLoadCache(node, opts);
+
     node.setSize(node.computeSize());
 }
 
-async function doFetch(node, force, opts) {
-    if (node.civitai_loading) return;
-    const modelWidget = node.widgets.find(w => w.name === opts.widgetName);
-    if (!modelWidget?.value) return;
-
-    if (node.civitai_abortController) node.civitai_abortController.abort();
-    node.civitai_abortController = new AbortController();
-
-    node.civitai_loading = true;
-    updateButtonLabel(node, "Loading...");
-
+// Dedicated hint for the exact phase where the full SHA256 of the model file
+// runs (first time after a restart, or file modified). Localhost-only check.
+async function hintIfHashing(node, opts, requestedModel, signal) {
+    if (!opts.hashStatusUrl) return;
     try {
-        const resp = await fetch(opts.fetchUrl, {
+        const resp = await fetch(opts.hashStatusUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ [opts.fetchBodyKey]: modelWidget.value, force }),
-            signal: node.civitai_abortController.signal,
+            body: JSON.stringify({ [opts.fetchBodyKey]: requestedModel }),
+            signal,
         });
+        if (resp.ok) {
+            const h = await resp.json();
+            if (!h.cached) setFetchStatus(node, "Hashing model file (one-time)...", { sticky: true });
+        }
+    } catch (e) { /* hint only — never block the flow */ }
+}
+
+// Cache-only auto display: peek the disk cache (localhost, no internet) and
+// populate the panel if the selected model has a cache entry. On a miss the
+// panel stays empty and the button keeps its "Fetch Civitai Info" label.
+// Retries briefly because on page refresh the combo widget value is restored
+// asynchronously (the model list loads via API after onConfigure).
+async function autoLoadCache(node, opts, attempt) {
+    attempt = attempt || 0;
+    const modelWidget = node.widgets?.find(w => w.name === opts.widgetName);
+    if (!modelWidget || !opts.peekUrl) {
+        if (!modelWidget && attempt < 8) setTimeout(() => autoLoadCache(node, opts, attempt + 1), 250);
+        return;
+    }
+    if (!modelWidget.value) {
+        if (attempt < 8) setTimeout(() => autoLoadCache(node, opts, attempt + 1), 250);
+        return;
+    }
+    const requestedModel = modelWidget.value;
+    // Only the latest auto-load run may write the hint (load + configure + widget
+    // callback can fire several runs concurrently)
+    const token = (node.civitai_autoLoadToken = (node.civitai_autoLoadToken || 0) + 1);
+    const stale = () => token !== node.civitai_autoLoadToken;
+    // Hint that the node is auto-loading on its own (no internet involved)
+    setFetchStatus(node, "Retrieving from cache...", { sticky: true });
+    await hintIfHashing(node, opts, requestedModel);
+    try {
+        const resp = await fetch(opts.peekUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ [opts.fetchBodyKey]: requestedModel }),
+        });
+        if (stale()) return;
+        // 400/404 here just means "no usable cache entry" (e.g. widget value not
+        // resolvable yet during workflow restore) — stay silent, it's automatic
+        if (!resp.ok) { setFetchStatus(node, null); return; }
+        const peek = await resp.json();
+        if (stale()) return;
+        if (!peek.exists || !peek.data) {
+            setFetchStatus(node, "No cache — press Fetch to retrieve from Civitai");
+            return;
+        }
+        // Only display if the model is still the selected one
+        if (node.widgets?.find(w => w.name === opts.widgetName)?.value !== requestedModel) {
+            setFetchStatus(node, null);
+            return;
+        }
+        node.civitai_cache = peek.data;
+        node.civitai_image_index = 0;
+        node.civitai_nsfw_unblurred = {};
+        setFetchStatus(node, "Loaded from cache");
+        updateButtonLabel(node);
+        updatePreviewContent(node);
+    } catch (e) {
+        // Peek failed (e.g. server hiccup): stay silent, leave the "Fetch..." button as-is
+        if (!stale()) setFetchStatus(node, null);
+    }
+}
+
+async function doFetch(node, force, opts) {
+    const modelWidget = node.widgets.find(w => w.name === opts.widgetName);
+    if (!modelWidget?.value) return;
+    const requestedModel = modelWidget.value;
+
+    // Parallel fetches are allowed: every model gets its own request and none
+    // aborts another. The backend dedups per file hash and always writes the
+    // disk cache, so background fetches still get cached.
+    const controller = new AbortController();
+    (node.civitai_abortControllers ||= new Set()).add(controller);
+
+    node.civitai_loadingCount = (node.civitai_loadingCount || 0) + 1;
+    if (node.civitai_loadingCount === 1) updateButtonLabel(node, "Loading...");
+
+    // Only touch the panel if the fetched model is still the selected one
+    const isCurrent = () =>
+        node.widgets.find(w => w.name === opts.widgetName)?.value === requestedModel;
+
+    const postJson = (url, payload) => fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+    });
+
+    try {
+        // Phase 1 (non-forced only): disk cache via localhost peek — no internet needed
+        if (!force && opts.peekUrl) {
+            setFetchStatus(node, "Retrieving from cache...", { sticky: true });
+            await hintIfHashing(node, opts, requestedModel, controller.signal);
+            const peekStart = Date.now();
+            const peekResp = await postJson(opts.peekUrl, { [opts.fetchBodyKey]: requestedModel });
+            if (peekResp.ok) {
+                const peek = await peekResp.json();
+                if (peek.exists && peek.data) {
+                    if (isCurrent()) {
+                        node.civitai_cache = peek.data;
+                        node.civitai_image_index = 0;
+                        node.civitai_nsfw_unblurred = {};
+                        setFetchStatus(node, "Loaded from cache");
+                        updateButtonLabel(node);
+                        updatePreviewContent(node);
+                    }
+                    return;
+                }
+            }
+            // Cache miss: keep the "Retrieving..." hint perceivable before switching
+            const elapsed = Date.now() - peekStart;
+            if (elapsed < 400) await new Promise(r => setTimeout(r, 400 - elapsed));
+        }
+
+        // Phase 2: real internet call to Civitai
+        setFetchStatus(node, "Fetching from civit...", { sticky: true });
+        const resp = await postJson(opts.fetchUrl, { [opts.fetchBodyKey]: requestedModel, force });
 
         if (!resp.ok) {
-            console.error(`[KaiCivitaiLoRA] HTTP ${resp.status}: ${await resp.text()}`);
+            const errText = await resp.text();
+            console.error(`[KaiCivitaiLoRA] HTTP ${resp.status}: ${errText}`);
+            if (isCurrent()) setFetchStatus(node, `Fetch failed (HTTP ${resp.status})`, { error: true });
             return;
         }
 
         const data = await resp.json();
 
-        if (!data.success) {
-            console.log(`[KaiCivitaiLoRA] API: ${data.error || "unknown"}`);
-            node.civitai_cache = data.data || null;
-        } else {
-            node.civitai_cache = data.data;
-            node.civitai_image_index = 0;
-            node.civitai_nsfw_unblurred = {};
+        if (isCurrent()) {
+            if (!data.success) {
+                console.log(`[KaiCivitaiLoRA] API: ${data.error || "unknown"}`);
+                node.civitai_cache = data.data || null;
+                setFetchStatus(node, `Fetch failed: ${data.error || "unknown error"}`, { error: true });
+            } else {
+                node.civitai_cache = data.data;
+                node.civitai_image_index = 0;
+                node.civitai_nsfw_unblurred = {};
+                setFetchStatus(node, data.cached ? "Loaded from cache" : "Fetched from Civitai");
+            }
+            updateButtonLabel(node);
+            updatePreviewContent(node);
+        } else if (!data.success) {
+            console.log(`[KaiCivitaiLoRA] API (background, model switched): ${data.error || "unknown"}`);
         }
-        updateButtonLabel(node);
-        updatePreviewContent(node);
     } catch (e) {
-        if (e.name !== "AbortError") console.error(`[KaiCivitaiLoRA] Fetch failed:`, e);
+        if (e.name !== "AbortError") {
+            console.error(`[KaiCivitaiLoRA] Fetch failed:`, e);
+            // fetch() throws TypeError on network-level failures (offline, DNS, CORS)
+            const offline = e instanceof TypeError;
+            if (isCurrent()) {
+                setFetchStatus(node, offline
+                    ? "Internet connection down — cannot reach Civitai"
+                    : `Fetch failed: ${e.message || e}`, { error: true });
+            }
+        }
     } finally {
-        node.civitai_loading = false;
-        node.civitai_abortController = null;
-        updateButtonLabel(node);
+        node.civitai_abortControllers?.delete(controller);
+        node.civitai_loadingCount = Math.max(0, (node.civitai_loadingCount || 1) - 1);
+        if (node.civitai_loadingCount === 0) {
+            updateButtonLabel(node);
+            // Clear a sticky phase hint only if no outcome message replaced it
+            const t = node.civitai_statusEl?.textContent || "";
+            if (t.startsWith("Fetching") || t.startsWith("Retrieving")) setFetchStatus(node, null);
+        }
     }
 }
 
@@ -341,13 +565,34 @@ function updateButtonLabel(node, override) {
     node.civitai_button.name = node.civitai_cache ? "Refresh" : "Fetch Civitai Info";
 }
 
+// Show a transient hint in the panel. Sticky messages (the "Fetching..." one)
+// stay until replaced; others auto-hide after a few seconds.
+function setFetchStatus(node, text, opts) {
+    const el = node.civitai_statusEl;
+    if (!el) return;
+    if (node.civitai_statusTimer) { clearTimeout(node.civitai_statusTimer); node.civitai_statusTimer = null; }
+    if (!text) { el.style.display = "none"; el.textContent = ""; return; }
+    el.textContent = text;
+    el.style.color = opts?.error ? "#ff6b6b" : "#9cdcfe";
+    el.style.display = "block";
+    if (!opts?.sticky) {
+        node.civitai_statusTimer = setTimeout(() => {
+            el.style.display = "none";
+            el.textContent = "";
+            node.civitai_statusTimer = null;
+        }, 6000);
+    }
+}
+
 function updatePreviewContent(node) {
     const c = node.civitai_cache;
-    const { civitai_modelEl:modelEl, civitai_triggersHeaderEl:trigHeader, civitai_copyAllBtnEl:copyAllBtn,
+    const { civitai_modelEl:modelEl, civitai_modelLinkEl:modelLink, civitai_triggersHeaderEl:trigHeader, civitai_copyAllBtnEl:copyAllBtn,
             civitai_triggersEl:trig, civitai_descLabelEl:descLabel,
             civitai_descEl:descEl, civitai_jsonLabelEl:jsonLabel,
             civitai_jsonEl:jsonEl, civitai_previewEl:preview,
             civitai_previewImg:imgEl, civitai_previewNsfw:nsfw,
+            civitai_nsfwBar:nsfwBar, civitai_nsfwBlurToggle:blurToggle,
+            civitai_nsfwReset:resetLink,
             civitai_previewPagination:pag, civitai_previewArrowL:al,
             civitai_previewArrowR:ar } = node;
     if (!modelEl || !trigHeader || !trig || !descEl || !jsonEl || !preview) return;
@@ -364,6 +609,15 @@ function updatePreviewContent(node) {
     } else {
         modelEl.style.display = "none";
         modelEl.textContent = "";
+    }
+
+    // Civitai page link from the cached modelId
+    if (c?.modelId) {
+        modelLink.href = `https://civitai.com/models/${c.modelId}`;
+        modelLink.style.display = "inline-block";
+    } else {
+        modelLink.style.display = "none";
+        modelLink.removeAttribute("href");
     }
 
     // Triggers header + one clickable chip per comma-separated word
@@ -410,12 +664,23 @@ function updatePreviewContent(node) {
         jsonEl.textContent = "";
     }
 
-    if (!c) { preview.style.display = "none"; return; }
+    if (!c) { preview.style.display = "none"; if (nsfwBar) nsfwBar.style.display = "none"; if (modelLink) modelLink.style.display = "none"; return; }
 
     const images = c.images || [];
-    if (!images.length) { preview.style.display = "none"; return; }
+    if (!images.length) { preview.style.display = "none"; if (nsfwBar) nsfwBar.style.display = "none"; return; }
 
     preview.style.display = "flex";
+    nsfwBar.style.display = "flex";
+    blurToggle.checked = node.civitai_nsfw_blur !== false;
+
+    // Disable the blur switch and reset link when no image in the carousel is NSFW
+    const hasNsfw = images.some(im => im?.nsfw);
+    blurToggle.disabled = !hasNsfw;
+    if (resetLink) {
+        resetLink.style.pointerEvents = hasNsfw ? "auto" : "none";
+        resetLink.style.color = hasNsfw ? "#6cb6ff" : "#555";
+        resetLink.style.textDecoration = hasNsfw ? "underline" : "none";
+    }
     const idx = node.civitai_image_index || 0;
     const i = idx % images.length;
     const info = images[i];
@@ -431,7 +696,7 @@ function updatePreviewContent(node) {
     const vid = node.civitai_previewVideo;
     // Real NSFW blur: the media element itself is blurred until the user clicks to reveal
     // (scale hides the transparent edges the blur leaves around the image)
-    const nsfwHidden = !!(info.nsfw && !node.civitai_nsfw_unblurred[i]);
+    const nsfwHidden = !!(node.civitai_nsfw_blur !== false && info.nsfw && !node.civitai_nsfw_unblurred[i]);
     const blur = nsfwHidden ? "blur(20px) saturate(0.5)" : "";
     const blurScale = nsfwHidden ? "scale(1.1)" : "";
     if (info.type === "video" || _isVideoUrl(info.url || "")) {

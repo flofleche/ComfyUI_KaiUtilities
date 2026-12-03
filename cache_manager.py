@@ -1,6 +1,5 @@
 import json
 import os
-from datetime import datetime, timezone
 
 
 def _import_compute_file_hash_sync():
@@ -51,20 +50,8 @@ class CacheManager:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
     def is_stale(self, data: dict) -> bool:
-        """Check if cached data is older than 7 days."""
-        fetched_at = data.get("fetched_at")
-        if not fetched_at:
-            return True
-        try:
-            # Parse ISO format with Z suffix (Python 3.10 compatible)
-            if fetched_at.endswith("Z"):
-                fetched_at = fetched_at[:-1]
-            dt = datetime.strptime(fetched_at, "%Y-%m-%dT%H:%M:%S")
-            dt = dt.replace(tzinfo=timezone.utc)
-            age = datetime.now(timezone.utc) - dt
-            return age.total_seconds() > 7 * 24 * 3600
-        except (ValueError, TypeError):
-            return True
+        """Cache entries never expire by age; only a manual Refresh refetches."""
+        return False
 
     def clear_cache(self, hash_val: str):
         """Delete cached metadata and images for a hash."""
