@@ -6,12 +6,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, "/home/kai-remote/github/ComfyUI/.worktrees/kai-civitai-lora")
-sys.path.insert(
-    0, "/home/kai-remote/github/ComfyUI/.worktrees/kai-civitai-lora/custom_nodes"
-)
 
-from ComfyUI_KaiUtilities.nodes import KaiCivitaiLoRALoader
+from ComfyUI_KaiUtilities.nodes import KaiCivitaiLoRALoader, KaiCivitaiDiffusionModelLoader
 
 
 class TestKaiCivitaiLoRALoader:
@@ -162,3 +158,94 @@ class TestKaiCivitaiLoRALoader:
                 )
 
         assert result == ("model_out", "clip_out", "", "")
+
+
+class TestKaiCivitaiDiffusionModelLoader:
+    def test_inherits_unet_loader(self):
+        from nodes import UNETLoader
+        assert issubclass(KaiCivitaiDiffusionModelLoader, UNETLoader)
+
+    def test_input_types_has_required_fields(self):
+        inputs = KaiCivitaiDiffusionModelLoader.INPUT_TYPES()
+        required = inputs.get("required", {})
+        assert "unet_name" in required
+        assert "weight_dtype" in required
+
+    def test_return_types(self):
+        assert KaiCivitaiDiffusionModelLoader.RETURN_TYPES == ("MODEL", "STRING", "STRING")
+
+    def test_return_names(self):
+        assert KaiCivitaiDiffusionModelLoader.RETURN_NAMES == (
+            "model", "trigger_words", "civitai_json"
+        )
+
+    def test_function_name(self):
+        assert KaiCivitaiDiffusionModelLoader.FUNCTION == "load_unet_with_info"
+
+    def test_load_unet_with_info_returns_empty_when_no_cache(self):
+        node = KaiCivitaiDiffusionModelLoader()
+        node.load_unet = MagicMock(return_value=("model_out",))
+
+        with patch("ComfyUI_KaiUtilities.nodes.cache_manager") as mock_cache:
+            mock_cache.get_cache_for_file_sync = MagicMock(return_value=None)
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/unet.safetensors") as mock_path:
+                result = node.load_unet_with_info("model.safetensors", "default")
+
+        mock_path.assert_called_once_with("diffusion_models", "model.safetensors")
+        assert result == ("model_out", "", "")
+
+    def test_load_unet_with_info_returns_trigger_words_and_json(self):
+        """Checkpoints usually have empty triggerWords; any present are passed through."""
+        node = KaiCivitaiDiffusionModelLoader()
+        node.load_unet = MagicMock(return_value=("model_out",))
+
+        cache_data = {
+            "hash": "abc123",
+            "name": "v1.0",
+            "triggerWords": ["cinematic"],
+            "modelType": "Checkpoint",
+        }
+
+        with patch("ComfyUI_KaiUtilities.nodes.cache_manager") as mock_cache:
+            mock_cache.get_cache_for_file_sync = MagicMock(return_value=cache_data)
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/unet.safetensors"):
+                result = node.load_unet_with_info("model.safetensors", "fp8_e4m3fn")
+
+        assert result[0] == "model_out"
+        assert result[1] == "cinematic"
+        assert json.loads(result[2]) == cache_data
+
+    def test_load_unet_with_info_empty_trigger_words(self):
+        """Checkpoint with no trigger words → empty string, model still returned."""
+        node = KaiCivitaiDiffusionModelLoader()
+        node.load_unet = MagicMock(return_value=("model_out",))
+
+        cache_data = {"hash": "abc123", "name": "v1.0", "triggerWords": []}
+
+        with patch("ComfyUI_KaiUtilities.nodes.cache_manager") as mock_cache:
+            mock_cache.get_cache_for_file_sync = MagicMock(return_value=cache_data)
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/unet.safetensors"):
+                result = node.load_unet_with_info("model.safetensors", "default")
+
+        assert result == ("model_out", "", json.dumps(cache_data))
+
+    def test_load_unet_with_info_path_error_returns_empty(self):
+        node = KaiCivitaiDiffusionModelLoader()
+        node.load_unet = MagicMock(return_value=("model_out",))
+
+        with patch("folder_paths.get_full_path_or_raise", side_effect=FileNotFoundError("not found")):
+            result = node.load_unet_with_info("missing.safetensors", "default")
+
+        assert result == ("model_out", "", "")
+
+    def test_load_unet_with_info_cache_lookup_error(self):
+        """Cache lookup failure should not crash the node."""
+        node = KaiCivitaiDiffusionModelLoader()
+        node.load_unet = MagicMock(return_value=("model_out",))
+
+        with patch("ComfyUI_KaiUtilities.nodes.cache_manager") as mock_cache:
+            mock_cache.get_cache_for_file_sync = MagicMock(side_effect=RuntimeError("unexpected"))
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/unet.safetensors"):
+                result = node.load_unet_with_info("model.safetensors", "default")
+
+        assert result == ("model_out", "", "")

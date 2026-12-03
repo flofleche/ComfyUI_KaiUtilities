@@ -100,9 +100,9 @@ class CacheManager:
             cache["hash"] = file_hash
         return cache
 
-    def get_image_path(self, hash_val: str, index: int) -> str:
-        """Get path for a cached preview image."""
-        return os.path.join(self.cache_dir, hash_val, f"preview_{index}.jpg")
+    def get_image_path(self, hash_val: str, index: int, ext: str = "jpg") -> str:
+        """Get path for a cached preview media file."""
+        return os.path.join(self.cache_dir, hash_val, f"preview_{index}.{ext}")
 
 
 # Module-level singleton

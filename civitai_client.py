@@ -13,6 +13,7 @@ _hash_cache: dict[str, str] = {}
 _session: aiohttp.ClientSession | None = None
 
 CIVITAI_API_URL = "https://civitai.com/api/v1/model-versions/by-hash"
+CIVITAI_MODEL_URL = "https://civitai.com/api/v1/models"
 
 
 def get_session() -> aiohttp.ClientSession:
@@ -82,6 +83,19 @@ async def fetch_model_by_hash(file_hash: str) -> dict:
         response.raise_for_status()
         data = await response.json()
         return data
+
+
+async def fetch_model_by_id(model_id) -> dict:
+    """Fetch the full model object (includes the model-page Markdown description)."""
+    session = get_session()
+    url = f"{CIVITAI_MODEL_URL}/{model_id}"
+    proxy = get_proxy_url()
+    kwargs = {}
+    if proxy:
+        kwargs["proxy"] = proxy
+    async with session.get(url, **kwargs) as response:
+        response.raise_for_status()
+        return await response.json()
 
 
 async def download_image(url: str, dest_path: str) -> bool:

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 from datetime import datetime, timezone
 
 import aiohttp
@@ -13,15 +14,22 @@ from .cache_manager import cache_manager
 WEB_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend")
 
 # Node exports -- required for ComfyUI to discover this node
-from .nodes import KaiCivitaiLoRALoader, TextLineCount, SaveAudioSilent
+from .nodes import (
+    KaiCivitaiDiffusionModelLoader,
+    KaiCivitaiLoRALoader,
+    TextLineCount,
+    SaveAudioSilent,
+)
 
 NODE_CLASS_MAPPINGS = {
     "KaiCivitaiLoRALoader": KaiCivitaiLoRALoader,
+    "KaiCivitaiDiffusionModelLoader": KaiCivitaiDiffusionModelLoader,
     "TextLineCount": TextLineCount,
     "SaveAudioSilent": SaveAudioSilent,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "KaiCivitaiLoRALoader": "Kai Civitai LoRA Loader",
+    "KaiCivitaiDiffusionModelLoader": "Kai Civitai Diffusion Model Loader",
     "TextLineCount": "Text Line Count",
     "SaveAudioSilent": "Save Audio (Silent)",
 }
@@ -40,6 +48,40 @@ _fetching_locks_lock = asyncio.Lock()
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_VIDEO_EXT_RE = re.compile(r"\.(mp4|m4v|webm|ogv|mov)(\?|#|$)", re.IGNORECASE)
+_VIDEO_CONTENT_TYPES = {
+    "mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm",
+    "ogv": "video/ogg", "mov": "video/quicktime",
+}
+
+
+def _video_info(url: str) -> str | None:
+    """Return the video content type if the URL points at a video file, else None."""
+    if not url:
+        return None
+    m = _VIDEO_EXT_RE.search(url)
+    return _VIDEO_CONTENT_TYPES.get(m.group(1).lower()) if m else None
+
+
+def _sniff_image_type(path: str) -> str:
+    """Detect the real image content type from magic bytes (extension is unreliable:
+    downloads are stored as .jpg regardless of actual format)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+    except OSError:
+        return "application/octet-stream"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return "application/octet-stream"
 
 
 def _err_msg(e: Exception) -> str:
@@ -79,7 +121,10 @@ def _normalize_civitai_response(raw: dict, file_hash: str) -> dict:
         "hash": file_hash,
         "modelId": raw.get("modelId"),
         "name": raw.get("name", ""),
-        "description": model.get("description", ""),
+        "modelName": model.get("name", ""),
+        "modelType": model.get("type", ""),
+        "nsfw": bool(model.get("nsfw", False)),
+        "description": model.get("description") or raw.get("description") or "",
         "triggerWords": trained_words,
         "images": images,
         "baseModel": raw.get("baseModel", ""),
@@ -119,10 +164,21 @@ async def _do_fetch(lora_path: str, file_hash: str, force: bool = False) -> dict
     # Normalize Civitai response
     data = _normalize_civitai_response(raw, file_hash)
 
-    # Download images
+    # The by-hash response often omits the model description; fetch the model
+    # page object as a fallback so the description preview has content
+    if not data.get("description") and data.get("modelId"):
+        from .civitai_client import fetch_model_by_id
+        try:
+            model_obj = await fetch_model_by_id(data["modelId"])
+            data["description"] = model_obj.get("description") or ""
+        except Exception:
+            pass
+
+    # Download images (videos keep their real extension so they are served correctly)
     images = data.get("images", [])
     for i, img in enumerate(images):
-        dest = cache_manager.get_image_path(file_hash, i)
+        ext = "mp4" if _video_info(img.get("url", "")) else "jpg"
+        dest = cache_manager.get_image_path(file_hash, i, ext)
         success = await download_image(img["url"], dest)
         if success:
             img["local_path"] = dest
@@ -134,29 +190,30 @@ async def _do_fetch(lora_path: str, file_hash: str, force: bool = False) -> dict
     return {"success": True, "data": data, "cached": False}
 
 
-async def fetch_civitai_info(request):
+async def _fetch_handler(request, category: str, body_key: str):
+    """Generic Civitai fetch for a model file category ("loras", "diffusion_models", ...)."""
     try:
         body = await request.json()
     except Exception:
         return web.json_response({"success": False, "error": "Invalid JSON"}, status=400)
 
-    lora_name = body.get("lora_name")
+    file_name = body.get(body_key)
     force = body.get("force", False)
 
-    if not lora_name:
-        return web.json_response({"success": False, "error": "Missing lora_name"}, status=400)
+    if not file_name:
+        return web.json_response({"success": False, "error": f"Missing {body_key}"}, status=400)
 
-    allowed = folder_paths.get_filename_list("loras")
-    if lora_name not in allowed:
-        return web.json_response({"success": False, "error": "Invalid lora_name"}, status=400)
+    allowed = folder_paths.get_filename_list(category)
+    if file_name not in allowed:
+        return web.json_response({"success": False, "error": f"Invalid {body_key}"}, status=400)
 
     try:
-        lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
+        file_path = folder_paths.get_full_path_or_raise(category, file_name)
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)}, status=400)
 
     try:
-        file_hash = await compute_file_hash(lora_path)
+        file_hash = await compute_file_hash(file_path)
     except Exception as e:
         return web.json_response({"success": False, "error": f"Hash failed: {_err_msg(e)}"}, status=500)
 
@@ -170,7 +227,7 @@ async def fetch_civitai_info(request):
     try:
         async with lock:
             try:
-                result = await _do_fetch(lora_path, file_hash, force=force)
+                result = await _do_fetch(file_path, file_hash, force=force)
             except aiohttp.ClientResponseError as e:
                 if e.status == 404:
                     cached = cache_manager.read_cache(file_hash)
@@ -195,6 +252,16 @@ async def fetch_civitai_info(request):
     return web.json_response(result)
 
 
+async def fetch_civitai_info(request):
+    """POST /kai/civitai/fetch — body: {"lora_name": ..., "force": bool}"""
+    return await _fetch_handler(request, "loras", "lora_name")
+
+
+async def fetch_civitai_diffusion_info(request):
+    """POST /kai/civitai/diffusion/fetch — body: {"unet_name": ..., "force": bool}"""
+    return await _fetch_handler(request, "diffusion_models", "unet_name")
+
+
 async def get_cache(request):
     hash_val = request.match_info["hash"]
     cached = cache_manager.read_cache(hash_val)
@@ -215,7 +282,14 @@ async def get_image(request):
     if len(hash_val) != 64 or not all(c in "0123456789abcdefABCDEF" for c in hash_val):
         return web.json_response({"error": "Invalid hash"}, status=400)
 
-    image_path = cache_manager.get_image_path(hash_val, index)
+    # Prefer the local_path recorded in the cache entry (videos may use a non-jpg extension)
+    info = {}
+    cached = cache_manager.read_cache(hash_val)
+    if cached:
+        imgs = cached.get("images", [])
+        if 0 <= index < len(imgs):
+            info = imgs[index]
+    image_path = info.get("local_path") or cache_manager.get_image_path(hash_val, index)
     cache_dir = os.path.realpath(cache_manager.cache_dir)
     abs_image_path = os.path.realpath(image_path)
 
@@ -226,7 +300,12 @@ async def get_image(request):
     if not os.path.exists(abs_image_path):
         return web.json_response({"error": "Not found"}, status=404)
 
-    return web.FileResponse(abs_image_path)
+    resp = web.FileResponse(abs_image_path)
+    # A video downloaded into a .jpg-named file (older caches) must still be served as video;
+    # images must carry a real image/* type or the browser clipboard will not treat them as images
+    video_type = _video_info(info.get("url", "")) or ("video/mp4" if info.get("type") == "video" else None)
+    resp.content_type = video_type or _sniff_image_type(abs_image_path)
+    return resp
 
 
 # Register HTTP routes only when ComfyUI server is available
@@ -235,7 +314,8 @@ try:
 except Exception:
     PromptServer = None  # type: ignore[misc,assignment]
 
-if PromptServer is not None:
+if PromptServer is not None and getattr(PromptServer, "instance", None) is not None:
     PromptServer.instance.routes.post("/kai/civitai/fetch")(fetch_civitai_info)
+    PromptServer.instance.routes.post("/kai/civitai/diffusion/fetch")(fetch_civitai_diffusion_info)
     PromptServer.instance.routes.get("/kai/civitai/cache/{hash}")(get_cache)
     PromptServer.instance.routes.get("/kai/civitai/image/{hash}/{index}")(get_image)

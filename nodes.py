@@ -3,10 +3,29 @@ import os
 
 import folder_paths
 
-# Import parent LoraLoader from ComfyUI built-in nodes
-from nodes import LoraLoader
+# Import parent loaders from ComfyUI built-in nodes
+from nodes import LoraLoader, UNETLoader
 
 from .cache_manager import cache_manager
+
+
+def _civitai_extras_for_file(file_path: str) -> tuple[str, str]:
+    """Look up the Civitai cache for a model file. Returns (trigger_words, civitai_json).
+
+    Defensive: any failure returns empty extras so the node never crashes.
+    """
+    # Use sync cache lookup because ComfyUI node FUNCTIONs run synchronously
+    # in worker threads (not in the async event loop). The sync hash function
+    # is safe here because worker threads can block on file I/O.
+    try:
+        cache = cache_manager.get_cache_for_file_sync(file_path)
+    except Exception:
+        return "", ""
+    if not cache:
+        return "", ""
+    words = cache.get("triggerWords")
+    trigger_words = ", ".join(str(w) for w in words) if isinstance(words, list) else ""
+    return trigger_words, json.dumps(cache)
 
 
 class KaiCivitaiLoRALoader(LoraLoader):
@@ -46,24 +65,44 @@ class KaiCivitaiLoRALoader(LoraLoader):
             # If path resolution fails, still return LoRA outputs with empty extras
             return (model_out, clip_out, "", "")
 
-        # Use sync cache lookup because ComfyUI node FUNCTIONs run synchronously
-        # in worker threads (not in the async event loop). The sync hash function
-        # is safe here because worker threads can block on file I/O.
-        try:
-            cache = cache_manager.get_cache_for_file_sync(lora_path)
-        except Exception:
-            # Defensive: any unexpected failure in cache lookup should not crash the node
-            return (model_out, clip_out, "", "")
-
-        trigger_words = ""
-        civitai_json = ""
-        if cache:
-            words = cache.get("triggerWords")
-            if isinstance(words, list):
-                trigger_words = ", ".join(str(w) for w in words)
-            civitai_json = json.dumps(cache)
-
+        trigger_words, civitai_json = _civitai_extras_for_file(lora_path)
         return (model_out, clip_out, trigger_words, civitai_json)
+
+
+class KaiCivitaiDiffusionModelLoader(UNETLoader):
+    """UNETLoader for diffusion models (models/unet, models/diffusion_models),
+    plus Civitai metadata (trigger words / JSON) when the file was fetched."""
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "unet_name": (folder_paths.get_filename_list("diffusion_models"), {}),
+                "weight_dtype": (
+                    ["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"],
+                    {"advanced": True},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL", "STRING", "STRING")
+    RETURN_NAMES = ("model", "trigger_words", "civitai_json")
+    FUNCTION = "load_unet_with_info"
+    CATEGORY = "KaiUtilities/loaders"
+
+    def load_unet_with_info(self, unet_name, weight_dtype="default"):
+        # Load the diffusion model using parent logic
+        (model_out,) = self.load_unet(unet_name, weight_dtype)
+
+        # Get cached info if available (node does NOT auto-fetch; user must click button)
+        try:
+            unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+        except (FileNotFoundError, KeyError):
+            # If path resolution fails, still return the model with empty extras
+            return (model_out, "", "")
+
+        trigger_words, civitai_json = _civitai_extras_for_file(unet_path)
+        return (model_out, trigger_words, civitai_json)
 
 
 class TextLineCount:

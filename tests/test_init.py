@@ -7,9 +7,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, "/home/kai-remote/github/ComfyUI/.worktrees/kai-civitai-lora")
 
-from ComfyUI_KaiUtilities import _normalize_civitai_response, fetch_civitai_info, get_cache, get_image
+from ComfyUI_KaiUtilities import (
+    _normalize_civitai_response,
+    fetch_civitai_info,
+    fetch_civitai_diffusion_info,
+    get_cache,
+    get_image,
+)
 
 
 def _run_async(coro):
@@ -86,6 +91,19 @@ class TestNormalizeCivitaiResponse:
         result = _normalize_civitai_response(raw, "hash123")
         assert result["description"] == ""
 
+    def test_description_falls_back_to_version_level(self):
+        """by-hash responses often omit model.description; use the version description."""
+        raw = {
+            "name": "Slim Model",
+            "trainedWords": [],
+            "description": "Version-level description",
+            "model": {},
+            "images": [],
+            "files": [],
+        }
+        result = _normalize_civitai_response(raw, "hash123")
+        assert result["description"] == "Version-level description"
+
     def test_nsfw_uses_boolean_field(self):
         """nsfw is a boolean on image objects, not nsfwLevel."""
         raw = {
@@ -113,6 +131,36 @@ class TestNormalizeCivitaiResponse:
         result = _normalize_civitai_response(raw, "def456")
         assert result["downloadUrl"] == "https://lowercase.com/dl"
 
+    def test_checkpoint_fields(self):
+        """Diffusion model (Checkpoint) versions expose model.name/type/nsfw."""
+        raw = {
+            "modelId": 999,
+            "name": "v1.0",
+            "baseModel": "Flux.1 D",
+            "trainedWords": [],
+            "model": {
+                "name": "My Flux Model",
+                "type": "Checkpoint",
+                "nsfw": False,
+                "description": "A checkpoint",
+            },
+            "images": [],
+            "files": [],
+        }
+        result = _normalize_civitai_response(raw, "hash999")
+        assert result["modelType"] == "Checkpoint"
+        assert result["modelName"] == "My Flux Model"
+        assert result["nsfw"] is False
+        assert result["baseModel"] == "Flux.1 D"
+        assert result["triggerWords"] == []
+
+    def test_model_fields_default_when_model_missing(self):
+        raw = {"name": "No Model", "trainedWords": [], "model": None, "images": [], "files": []}
+        result = _normalize_civitai_response(raw, "hash123")
+        assert result["modelType"] == ""
+        assert result["modelName"] == ""
+        assert result["nsfw"] is False
+
 
 class TestFetchCivitaiInfo:
     def test_missing_lora_name(self):
@@ -139,6 +187,38 @@ class TestFetchCivitaiInfo:
             with patch("folder_paths.get_full_path_or_raise", return_value="/fake/test.safetensors"):
                 with patch("ComfyUI_KaiUtilities.compute_file_hash", side_effect=RuntimeError("hash failed")):
                     response = _run_async(fetch_civitai_info(mock_request))
+        assert response.status == 500
+        body = json.loads(response.text)
+        assert "Hash failed" in body["error"]
+
+
+class TestFetchCivitaiDiffusionInfo:
+    def test_missing_unet_name(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={})
+        response = _run_async(fetch_civitai_diffusion_info(mock_request))
+        assert response.status == 400
+        body = json.loads(response.text)
+        assert "Missing unet_name" in body["error"]
+
+    def test_invalid_unet_name(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"unet_name": "nonexistent.safetensors"})
+        with patch("folder_paths.get_filename_list", return_value=["valid.safetensors"]) as mock_list:
+            response = _run_async(fetch_civitai_diffusion_info(mock_request))
+        mock_list.assert_called_once_with("diffusion_models")
+        assert response.status == 400
+        body = json.loads(response.text)
+        assert "Invalid unet_name" in body["error"]
+
+    def test_resolves_path_in_diffusion_models_category(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"unet_name": "model.safetensors"})
+        with patch("folder_paths.get_filename_list", return_value=["model.safetensors"]):
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/model.safetensors") as mock_path:
+                with patch("ComfyUI_KaiUtilities.compute_file_hash", side_effect=RuntimeError("hash failed")):
+                    response = _run_async(fetch_civitai_diffusion_info(mock_request))
+        mock_path.assert_called_once_with("diffusion_models", "model.safetensors")
         assert response.status == 500
         body = json.loads(response.text)
         assert "Hash failed" in body["error"]
