@@ -208,7 +208,7 @@ function addCivitaiWidgets(node, opts) {
 
     const nsfw = document.createElement("div");
     nsfw.style.cssText =
-        "display:none;position:absolute;inset:0;background:rgba(255,0,0,0.15);" +
+        "display:none;position:absolute;inset:0;background:rgba(0,0,0,0.35);" +
         "align-items:center;justify-content:center;";
     nsfw.innerHTML = '<span style="background:rgba(255,0,0,0.8);color:#fff;padding:4px 12px;border-radius:3px;font:bold 14px sans-serif;">NSFW</span>';
     preview.appendChild(nsfw);
@@ -429,14 +429,23 @@ function updatePreviewContent(node) {
     if (imgIdx < 0) return;
     const mediaUrl = `${API_BASE}/image/${c.hash}/${imgIdx}`;
     const vid = node.civitai_previewVideo;
+    // Real NSFW blur: the media element itself is blurred until the user clicks to reveal
+    // (scale hides the transparent edges the blur leaves around the image)
+    const nsfwHidden = !!(info.nsfw && !node.civitai_nsfw_unblurred[i]);
+    const blur = nsfwHidden ? "blur(20px) saturate(0.5)" : "";
+    const blurScale = nsfwHidden ? "scale(1.1)" : "";
     if (info.type === "video" || _isVideoUrl(info.url || "")) {
         imgEl.style.display = "none";
+        imgEl.style.filter = "";
+        imgEl.style.transform = "";
         vid.controls = true;
         if (vid.src !== mediaUrl) vid.src = mediaUrl;
         vid.style.display = "block";
+        vid.style.filter = blur;
+        vid.style.transform = blurScale;
         pag.style.display = "none"; // keep the pagination bar from covering the video controls
     } else {
-        if (vid) vid.style.display = "none";
+        if (vid) { vid.style.display = "none"; vid.style.filter = ""; vid.style.transform = ""; }
         pag.style.display = "";
         const key = `${c.hash}_${imgIdx}`;
         let imgObj = _imageCache[key];
@@ -447,8 +456,10 @@ function updatePreviewContent(node) {
         }
         imgEl.src = imgObj.src;
         imgEl.style.display = "";
+        imgEl.style.filter = blur;
+        imgEl.style.transform = blurScale;
     }
-    nsfw.style.display = (info.nsfw && !node.civitai_nsfw_unblurred[i]) ? "flex" : "none";
+    nsfw.style.display = nsfwHidden ? "flex" : "none";
 }
 
 function _setImageCache(key, img) {
