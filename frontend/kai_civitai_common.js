@@ -232,12 +232,13 @@ function addCivitaiWidgets(node, opts) {
     descLabel.style.cssText =
         "color:#888;font:11px sans-serif;padding:2px 2px;display:none;cursor:pointer;user-select:none;" +
         "align-items:center;justify-content:space-between;";
+    descLabel.title = "Click to expand/collapse · D fullscreen";
     descLabel.appendChild(document.createTextNode("Description:"));
 
     // Enlarge button on the top-right of the description frame → fullscreen overlay
     const descFullBtn = document.createElement("span");
     descFullBtn.textContent = "⤢";
-    descFullBtn.title = "Fullscreen description";
+    descFullBtn.title = "Fullscreen description (D)";
     descFullBtn.style.cssText = "cursor:pointer;color:#888;font-size:13px;padding:0 2px;";
     const openDescFullscreen = () => {
         const c = node.civitai_cache;
@@ -381,7 +382,7 @@ function addCivitaiWidgets(node, opts) {
     // Enlarge button on the top-right of the carousel frame → fullscreen overlay
     const previewFullBtn = document.createElement("div");
     previewFullBtn.textContent = "⤢";
-    previewFullBtn.title = "Fullscreen preview";
+    previewFullBtn.title = "Fullscreen preview (F)";
     previewFullBtn.style.cssText =
         "position:absolute;top:2px;right:2px;z-index:5;width:22px;height:22px;display:none;" +
         "align-items:center;justify-content:center;background:rgba(0,0,0,0.5);color:#fff;" +
@@ -475,7 +476,7 @@ function addCivitaiWidgets(node, opts) {
 
     // Pointer handler for pagination + NSFW reveal + copy image to clipboard.
     // pointerdown (not click): the app layer can swallow click on DOM widgets, pointerdown always reaches us.
-    preview.title = "Click the image to copy it (paste elsewhere as an image)";
+    preview.title = "Click image: copy to clipboard · click NSFW: reveal · ←/→ navigate · F fullscreen";
     preview.tabIndex = -1; // focusable so arrow keys work on the minified carousel
     preview.addEventListener("pointerdown", (e) => {
         preview.focus();
@@ -670,9 +671,19 @@ function navigateCarousel(node, dir) {
 }
 
 function _fsKeyHandler(e) {
-    if (e.key === "Escape") { closeFullscreen(); return; }
-    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && _fsNavigate) {
+    if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        closeFullscreen();
+        return;
+    }
+    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && _fsNavigate) {
+        // Capture phase + stopImmediatePropagation: the workflow canvas must not
+        // see these arrows while fullscreen is open (no focus/selection drift)
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         _fsNavigate(e.key === "ArrowLeft" ? -1 : 1);
     }
 }
@@ -685,7 +696,7 @@ function closeFullscreen() {
     // Return focus to the owner's preview frame so arrow keys keep working right away
     const owner = _fsNode;
     _fsNode = null;
-    document.removeEventListener("keydown", _fsKeyHandler);
+    document.removeEventListener("keydown", _fsKeyHandler, true);
     if (owner?.civitai_previewEl) owner.civitai_previewEl.focus();
 }
 
@@ -705,9 +716,14 @@ function openFullscreen(buildContent, onRerender, onNavigate, ownerNode) {
         closeBtn.style.cssText = "position:fixed;top:12px;right:16px;background:#2a2a2a;color:#eee;" +
             "border:1px solid #555;border-radius:3px;padding:4px 12px;font:13px sans-serif;cursor:pointer;";
         closeBtn.addEventListener("click", (e) => { e.stopPropagation(); closeFullscreen(); });
+        const hint = document.createElement("div");
+        hint.textContent = "←/→ navigate · F image · D text · Esc close";
+        hint.style.cssText = "position:fixed;bottom:10px;left:50%;transform:translateX(-50%);" +
+            "color:#888;font:11px sans-serif;background:rgba(0,0,0,0.5);padding:3px 10px;border-radius:3px;pointer-events:none;";
         _fsOverlay.tabIndex = -1; // focusable so arrow keys work immediately
         _fsOverlay.appendChild(_fsContent);
         _fsOverlay.appendChild(closeBtn);
+        _fsOverlay.appendChild(hint);
         _fsOverlay.addEventListener("click", closeFullscreen);
         document.body.appendChild(_fsOverlay);
     }
@@ -715,7 +731,12 @@ function openFullscreen(buildContent, onRerender, onNavigate, ownerNode) {
     buildContent(_fsContent);
     _fsOverlay.style.display = "flex";
     _fsOverlay.focus();
-    document.addEventListener("keydown", _fsKeyHandler);
+    // Capture phase so our handler runs before any workflow/canvas key handling
+    document.addEventListener("keydown", _fsKeyHandler, true);
+    // Freeze the canvas selection on the owner node while fullscreen is open
+    if (ownerNode && app.canvas?.selectNode) {
+        try { app.canvas.selectNode(ownerNode, false); } catch (err) { /* non-fatal */ }
+    }
 }
 
 // Dedicated hint for the exact phase where the full SHA256 of the model file
