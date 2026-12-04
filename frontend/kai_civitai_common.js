@@ -93,6 +93,14 @@ function addCivitaiWidgets(node, opts) {
     });
     node.widgets.unshift(autoFetchToggle);
 
+    // Pre-cache button on top: fetch every model of the dropdown in the
+    // background (max 3 at a time, cache-first) and fill the disk cache
+    node.civitai_precaching = false;
+    node.civitai_precacheBtn = node.addWidget("button", "pre-cache all", "Pre-cache all", () => {
+        startPrecache(node, opts);
+    });
+    node.widgets.unshift(node.civitai_precacheBtn);
+
     // Fetch / Refresh button
     node.civitai_button = node.addWidget("button", "fetch", "Fetch Civitai Info", () => {
         doFetch(node, node.civitai_cache !== null, opts);
@@ -139,6 +147,20 @@ function addCivitaiWidgets(node, opts) {
     const statusEl = document.createElement("div");
     statusEl.style.cssText = "display:none;font:11px sans-serif;padding:2px;color:#888;";
     domContainer.appendChild(statusEl);
+
+    // Pre-cache progress bar + detail line (percent, currently fetching, errors)
+    const preBarWrap = document.createElement("div");
+    preBarWrap.style.cssText = "display:none;margin:2px 0;";
+    const preBarTrack = document.createElement("div");
+    preBarTrack.style.cssText = "height:8px;background:#2a2a2a;border-radius:3px;overflow:hidden;";
+    const preBarInner = document.createElement("div");
+    preBarInner.style.cssText = "height:100%;width:0%;background:#4caf50;transition:width 0.2s;";
+    preBarTrack.appendChild(preBarInner);
+    preBarWrap.appendChild(preBarTrack);
+    const preLabel = document.createElement("div");
+    preLabel.style.cssText = "color:#888;font:11px sans-serif;padding:2px;word-break:break-word;";
+    preBarWrap.appendChild(preLabel);
+    domContainer.appendChild(preBarWrap);
 
     // Base generation model line (Civitai "baseModel", e.g. SDXL 1.0, Pony, Flux.1 D) — first line, above triggers
     const modelRow = document.createElement("div");
@@ -263,6 +285,9 @@ function addCivitaiWidgets(node, opts) {
     resetOverlays.style.cssText = "color:#6cb6ff;cursor:pointer;text-decoration:underline;";
     resetOverlays.addEventListener("click", (e) => {
         e.stopPropagation();
+        // Reset also forces the global blur back ON, so every NSFW image is overlaid again
+        node.civitai_nsfw_blur = true;
+        if (node.civitai_nsfwBlurToggle) node.civitai_nsfwBlurToggle.checked = true;
         node.civitai_nsfw_unblurred = {};
         updatePreviewContent(node);
     });
@@ -346,6 +371,9 @@ function addCivitaiWidgets(node, opts) {
 
     // Store refs
     node.civitai_statusEl = statusEl;
+    node.civitai_precacheBarWrap = preBarWrap;
+    node.civitai_precacheBarInner = preBarInner;
+    node.civitai_precacheLabel = preLabel;
     node.civitai_modelEl = modelEl;
     node.civitai_modelLinkEl = modelLink;
     node.civitai_triggersHeaderEl = triggersHeader;
@@ -380,6 +408,76 @@ function addCivitaiWidgets(node, opts) {
     autoLoadCache(node, opts);
 
     node.setSize(node.computeSize());
+}
+
+// Pre-cache every model of the node's dropdown in a background job, max 3
+// concurrent fetches, cache-first (already-cached models return instantly).
+async function startPrecache(node, opts) {
+    if (node.civitai_precaching) return;
+    const modelWidget = node.widgets?.find(w => w.name === opts.widgetName);
+    const list = (modelWidget?.options?.values || []).filter(v => typeof v === "string" && v);
+    if (!list.length) return;
+
+    node.civitai_precaching = true;
+    node.civitai_precacheBtn.name = "Pre-caching...";
+    const wrap = node.civitai_precacheBarWrap;
+    if (wrap) wrap.style.display = "block";
+
+    const total = list.length;
+    let done = 0;
+    let idx = 0;
+    const running = new Set();
+    const errors = [];
+
+    const updateBar = () => {
+        const pct = total ? Math.round((done / total) * 100) : 100;
+        if (node.civitai_precacheBarInner) node.civitai_precacheBarInner.style.width = pct + "%";
+        if (node.civitai_precacheLabel) {
+            const cur = [...running].join(", ");
+            node.civitai_precacheLabel.textContent =
+                `${pct}% (${done}/${total})` +
+                (cur ? ` — fetching: ${cur}` : "") +
+                (errors.length ? ` — errors: ${errors.join("; ")}` : "");
+        }
+    };
+    updateBar();
+
+    const worker = async () => {
+        while (idx < list.length) {
+            const name = list[idx++];
+            running.add(name);
+            updateBar();
+            try {
+                const resp = await fetch(opts.fetchUrl, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ [opts.fetchBodyKey]: name, force: false }),
+                });
+                if (!resp.ok) {
+                    errors.push(`${name}: HTTP ${resp.status}`);
+                } else {
+                    const data = await resp.json();
+                    if (!data.success) errors.push(`${name}: ${data.error || "error"}`);
+                }
+            } catch (e) {
+                errors.push(`${name}: ${e.message || e}`);
+            } finally {
+                running.delete(name);
+                done++;
+                updateBar();
+            }
+        }
+    };
+
+    await Promise.all([worker(), worker(), worker()]);
+
+    node.civitai_precaching = false;
+    node.civitai_precacheBtn.name = "Pre-cache all";
+    updateBar();
+    setFetchStatus(node, errors.length
+        ? `Pre-cache done: ${done - errors.length}/${total} cached, ${errors.length} failed`
+        : `Pre-cache done: ${total}/${total} cached`, { error: errors.length > 0 });
+    setTimeout(() => { if (wrap) wrap.style.display = "none"; }, 8000);
 }
 
 // Dedicated hint for the exact phase where the full SHA256 of the model file
