@@ -9,6 +9,22 @@ const MAX_IMAGE_CACHE = 50;
 const _imageCacheKeys = [];
 const _imageCache = {};
 
+// Per-endpoint cache of the class-filter payloads ({files: [{name, base}]})
+const _typesCache = {};
+
+// Single source for all keyboard shortcuts: the help box, the fullscreen hint
+// bar and tooltips are all rendered from this array
+const SHORTCUTS = [
+    { keys: "←/→", label: "Previous / next image", short: "image" },
+    { keys: "Alt+←/→", label: "Previous / next model", short: "model" },
+    { keys: "Alt+Shift+←/→", label: "Previous / next class", short: "class" },
+    { keys: "F", label: "Fullscreen image", short: "fullscreen image" },
+    { keys: "D", label: "Fullscreen description", short: "fullscreen text" },
+    { keys: "Alt+N", label: "Toggle blur on current image", short: "blur image" },
+    { keys: "Ctrl+Alt+N", label: "Toggle global blur (resets overlays)", short: "blur all" },
+    { keys: "Esc", label: "Exit fullscreen", short: "exit" },
+];
+
 export function registerCivitaiPanel(opts) {
 
     app.registerExtension({
@@ -39,6 +55,8 @@ export function registerCivitaiPanel(opts) {
             canvas.onNodeSelected = function(node) {
                 origSel?.apply(this, arguments);
                 _kaiActiveNode = node?.civitai_previewEl ? node : null;
+                // Don't steal focus while a fullscreen overlay is open
+                if (_fsOverlay && _fsOverlay.style.display === "flex") return;
                 if (node?.civitai_previewEl) node.civitai_previewEl.focus();
             };
         }
@@ -59,6 +77,7 @@ export function registerCivitaiPanel(opts) {
             this.civitai_cache = o.civitai_cache || null;
             this.civitai_image_index = o.civitai_image_index || 0;
             this.civitai_json_expanded = o.civitai_json_expanded || false;
+            this.civitai_keys_expanded = o.civitai_keys_expanded || false;
             this.civitai_nsfw_unblurred = {};
             this.civitai_nsfw_blur = o.civitai_nsfw_blur !== false;
             const afToggle = this.widgets?.find(w => w.name === "auto-fetch on switch");
@@ -98,6 +117,7 @@ function addCivitaiWidgets(node, opts) {
     node.civitai_abortControllers = new Set();
     node.civitai_nsfw_unblurred = {};
     node.civitai_json_expanded = false;
+    node.civitai_keys_expanded = false;
     node.civitai_nsfw_blur = true;
 
     // Main switch at the top of the widget list: when ON, changing the model
@@ -139,6 +159,12 @@ function addCivitaiWidgets(node, opts) {
             if (node.civitai_lastModel !== v) {
                 _kaiActiveNode = node; // keep keyboard ownership after switching model
                 node.civitai_lastModel = v;
+                // Keep the unfiltered model list fresh for the class filter —
+                // only while no filter is active, otherwise we'd capture the
+                // filtered list and shrink the universe
+                if (!node.civitai_classFilter || node.civitai_classFilter === "All classes") {
+                    node.civitai_allModelValues = (modelWidget.options?.values || []).filter(x => typeof x === "string" && x);
+                }
                 node.civitai_cache = null;
                 node.civitai_image_index = 0;
                 node.civitai_nsfw_unblurred = {};
@@ -164,6 +190,21 @@ function addCivitaiWidgets(node, opts) {
         _kaiActiveNode = node;
         node.civitai_previewEl?.focus();
     });
+
+    // Native combo widget (same picker style as the main model one) placed right
+    // after the model widget: filters the main list by base model class.
+    // Defaults to "All classes" = current behaviour. Classes come from the disk
+    // cache via the backend; files without cached metadata are "unknown".
+    const classWidget = node.addWidget("combo", "class_filter", "All classes", (v) => {
+        node.civitai_classFilter = v;
+        applyClassFilter(node);
+    }, { values: ["All classes"] });
+    const modelWidget0 = node.widgets.find(w => w.name === opts.widgetName);
+    const mwIdx = node.widgets.indexOf(modelWidget0);
+    if (mwIdx >= 0) node.widgets.splice(mwIdx + 1, 0, classWidget);
+    else node.widgets.push(classWidget);
+    node.civitai_classWidget = classWidget;
+    loadClassFilter(node, opts);
 
     // Transient fetch status hint: "Fetching..." while the job runs, a red error
     // message if the network call fails, a short confirmation on success
@@ -252,16 +293,33 @@ function addCivitaiWidgets(node, opts) {
     descFullBtn.title = "Fullscreen description (D)";
     descFullBtn.style.cssText = "cursor:pointer;color:#888;font-size:13px;padding:0 2px;";
     const openDescFullscreen = () => {
-        const c = node.civitai_cache;
-        if (!c?.description) return;
-        openFullscreen((content) => {
-            // Same Markdown rendering as the minified description block
+        // Reads the cache fresh on every render so model switches are reflected
+        const renderDesc = (content) => {
+            const c = node.civitai_cache;
+            if (!c?.description) return;
+            // Same Markdown rendering as the minified description block. No inner
+            // max-height/overflow: the focused fullscreen content (content) is the
+            // scroll container, so arrow keys scroll the text directly.
             const desc = document.createElement("div");
-            desc.style.cssText = "color:#ccc;font:13px sans-serif;max-width:80vw;max-height:86vh;" +
-                "overflow:auto;padding:12px;background:#1a1a1a;border-radius:4px;word-break:break-word;";
+            desc.style.cssText = "color:#ccc;font:13px sans-serif;max-width:80vw;" +
+                "padding:12px;background:#1a1a1a;border-radius:4px;word-break:break-word;";
             content.appendChild(desc);
             renderMarkdownInto(desc, c.description);
-        }, null, null, node);
+            // Force wrapping everywhere, including pre/code blocks, so long
+            // lines never create horizontal overflow
+            desc.style.overflowWrap = "anywhere";
+            for (const el of desc.querySelectorAll("pre, code, a")) {
+                el.style.whiteSpace = "pre-wrap";
+                el.style.overflowWrap = "anywhere";
+                el.style.wordBreak = "break-word";
+            }
+        };
+        openFullscreen(renderDesc, () => {
+            if (_fsContent && _fsNode === node) {
+                _fsContent.innerHTML = "";
+                renderDesc(_fsContent);
+            }
+        }, null, node, "text");
     };
     descFullBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -378,6 +436,15 @@ function addCivitaiWidgets(node, opts) {
         "border-radius:2px;z-index:4;pointer-events:none;";
     preview.appendChild(nsfwDot);
 
+    // Blue tag with the base model class (Flux.1 D, SDXL 1.0, ...) on the
+    // upper-left, shifted right when the red N tag is also shown
+    const classTag = document.createElement("div");
+    classTag.style.cssText =
+        "display:none;position:absolute;top:4px;left:4px;max-width:60%;overflow:hidden;" +
+        "text-overflow:ellipsis;white-space:nowrap;background:#2d6cdf;color:#fff;" +
+        "font:bold 9px sans-serif;padding:2px 6px;border-radius:2px;z-index:4;pointer-events:none;";
+    preview.appendChild(classTag);
+
     const pagination = document.createElement("div");
     pagination.style.cssText =
         "position:absolute;bottom:0;left:0;right:0;background:rgba(0,0,0,0.5);" +
@@ -410,13 +477,13 @@ function addCivitaiWidgets(node, opts) {
         "font-size:13px;cursor:pointer;border-radius:3px;";
     previewFullBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
     const openPreviewFullscreen = () => {
-        const c = node.civitai_cache;
-        if (!c?.images?.length) return;
-        const images = c.images;
-
         // Renders the current carousel index into the fullscreen content,
-        // with the same NSFW behaviour as the tiny carousel
+        // with the same NSFW behaviour as the tiny carousel. Reads the cache
+        // fresh on every render so model switches are reflected immediately.
         const renderFs = (content) => {
+            const c = node.civitai_cache;
+            if (!c?.images?.length) return;
+            const images = c.images;
             const i = (node.civitai_image_index || 0) % images.length;
             const info = images[i];
             if (!info) return;
@@ -445,6 +512,27 @@ function addCivitaiWidgets(node, opts) {
                     "background:#ff0000;color:#fff;font:bold 14px sans-serif;line-height:22px;text-align:center;" +
                     "border-radius:3px;z-index:100001;pointer-events:none;";
                 content.appendChild(dot);
+            }
+            // Same blue base-class tag, next to the N marker when present,
+            // with the model name after a " - " in a lighter font
+            if (c.baseModel) {
+                const tag = document.createElement("div");
+                tag.style.cssText = "position:fixed;top:14px;left:" + (info.nsfw ? "44px" : "14px") + ";" +
+                    "max-width:50vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" +
+                    "background:#2d6cdf;color:#fff;font:bold 11px sans-serif;padding:3px 8px;border-radius:3px;" +
+                    "z-index:100001;pointer-events:none;";
+                tag.appendChild(document.createTextNode(c.baseModel));
+                if (c.modelName || c.name) {
+                    const sep = document.createElement("span");
+                    sep.textContent = " - ";
+                    sep.style.cssText = "font-weight:normal;opacity:0.85;";
+                    const nm = document.createElement("span");
+                    nm.textContent = c.modelName || c.name;
+                    nm.style.cssText = "font-weight:normal;color:rgba(255,255,255,0.75);";
+                    tag.appendChild(sep);
+                    tag.appendChild(nm);
+                }
+                content.appendChild(tag);
             }
             if (nsfwHidden) {
                 // Stronger blur in fullscreen than the minified carousel (20px there)
@@ -495,7 +583,7 @@ function addCivitaiWidgets(node, opts) {
                 _fsContent.innerHTML = "";
                 renderFs(_fsContent);
             }
-        }, nav, node);
+        }, nav, node, "media");
     };
     previewFullBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -505,9 +593,42 @@ function addCivitaiWidgets(node, opts) {
 
     domContainer.appendChild(preview);
 
+    // Shortcuts help box: responsive grid (auto-fit → spreads into columns on
+    // wide nodes, stacks into one column when narrow), collapsible
+    const keysLabel = document.createElement("div");
+    keysLabel.style.cssText = "color:#9a9a9a;font:11px sans-serif;padding:2px 2px;cursor:pointer;user-select:none;";
+    keysLabel.textContent = "▶ Shortcuts:";
+    keysLabel.addEventListener("click", () => {
+        node.civitai_keys_expanded = !node.civitai_keys_expanded;
+        keysLabel.textContent = (node.civitai_keys_expanded ? "▼" : "▶") + " Shortcuts:";
+        keysBox.style.display = node.civitai_keys_expanded ? "grid" : "none";
+        flash(keysLabel);
+    });
+    domContainer.appendChild(keysLabel);
+
+    const keysBox = document.createElement("div");
+    keysBox.style.cssText =
+        "display:none;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:5px 12px;" +
+        "background:#1a1a1a;border-radius:4px;padding:6px;margin:2px 0;";
+    for (const sc of SHORTCUTS) {
+        const cell = document.createElement("div");
+        cell.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;";
+        const code = document.createElement("code");
+        code.textContent = sc.keys;
+        code.style.cssText = "background:#2a2a2a;border:1px solid #444;border-radius:3px;padding:1px 6px;" +
+            "font:bold 11px monospace;color:#9cdcfe;white-space:nowrap;";
+        const lbl = document.createElement("span");
+        lbl.textContent = sc.label;
+        lbl.style.cssText = "color:#ccc;font:bold 11px sans-serif;";
+        cell.appendChild(code);
+        cell.appendChild(lbl);
+        keysBox.appendChild(cell);
+    }
+    domContainer.appendChild(keysBox);
+
     // Pointer handler for pagination + NSFW reveal + copy image to clipboard.
     // pointerdown (not click): the app layer can swallow click on DOM widgets, pointerdown always reaches us.
-    preview.title = "Click image: copy · click NSFW: reveal · ←/→ navigate · Alt+←/→ switch model · F fullscreen · Alt+N blur/unblur image · Ctrl+Alt+N global blur on/off (resets overlays)";
+    preview.title = "Click image: copy · click NSFW: reveal · ←/→ navigate · Alt+←/→ model · Alt+Shift+←/→ class · F fullscreen · Alt+N blur/unblur image · Ctrl+Alt+N global blur on/off (resets overlays)";
     preview.tabIndex = -1; // focusable so arrow keys work on the minified carousel
     preview.addEventListener("pointerdown", (e) => {
         preview.focus();
@@ -536,7 +657,8 @@ function addCivitaiWidgets(node, opts) {
         if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
             e.stopPropagation();
             e.preventDefault();
-            if (e.altKey && !e.ctrlKey && !e.metaKey) navigateModelWidget(node, e.key === "ArrowLeft" ? -1 : 1);
+            if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) navigateClassFilter(node, e.key === "ArrowLeft" ? -1 : 1);
+            else if (e.altKey && !e.ctrlKey && !e.metaKey) navigateModelWidget(node, e.key === "ArrowLeft" ? -1 : 1);
             else navigateCarousel(node, e.key === "ArrowLeft" ? -1 : 1);
         } else if (e.key === "f" || e.key === "F") {
             e.stopPropagation();
@@ -572,7 +694,9 @@ function addCivitaiWidgets(node, opts) {
         const focused = canvas?.node_focus === node;
         if (!selected && !focused) return;
         e.preventDefault();
-        if (isArrow && e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (isArrow && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+            navigateClassFilter(node, e.key === "ArrowLeft" ? -1 : 1);
+        } else if (isArrow && e.altKey && !e.ctrlKey && !e.metaKey) {
             navigateModelWidget(node, e.key === "ArrowLeft" ? -1 : 1);
         } else if (isArrow) {
             navigateCarousel(node, e.key === "ArrowLeft" ? -1 : 1);
@@ -605,6 +729,7 @@ function addCivitaiWidgets(node, opts) {
     node.civitai_previewVideo = video;
     node.civitai_previewNsfw = nsfw;
     node.civitai_nsfwDot = nsfwDot;
+    node.civitai_classTag = classTag;
     node.civitai_nsfwBar = nsfwBar;
     node.civitai_nsfwBlurToggle = blurToggle;
     node.civitai_nsfwReset = resetOverlays;
@@ -706,6 +831,7 @@ let _fsContent = null;
 let _fsRerender = null;
 let _fsNavigate = null;
 let _fsNode = null;
+let _fsMode = null; // "media" | "text"
 // Last Kai node the user interacted with — its carousel owns the arrow/F/D/N keys
 let _kaiActiveNode = null;
 
@@ -717,17 +843,31 @@ function _installKaiKeyHook() {
     document.addEventListener("keydown", (e) => {
         const node = _kaiActiveNode;
         if (!node?.civitai_cache) return;
-        if (_fsOverlay && _fsOverlay.style.display === "flex") return; // fullscreen handler owns keys
+        const isArrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
+        const isClassNav = isArrow && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey;
+        const isModelNav = isArrow && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+        if (_fsOverlay && _fsOverlay.style.display === "flex") {
+            // Fullscreen open: model/class switches still apply to the owner node
+            // (fallback if the window-level fullscreen handler did not see the key)
+            if ((isClassNav || isModelNav) && _fsNode) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                if (isClassNav) navigateClassFilter(_fsNode, e.key === "ArrowLeft" ? -1 : 1);
+                else navigateModelWidget(_fsNode, e.key === "ArrowLeft" ? -1 : 1);
+                if (_fsRerender) _fsRerender();
+            }
+            return; // everything else belongs to the fullscreen handler
+        }
         const t = e.target;
         if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
-        const isArrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
-        const isModelNav = isArrow && e.altKey && !e.ctrlKey && !e.metaKey;
         const isFsKey = e.key === "f" || e.key === "F" || e.key === "d" || e.key === "D";
         const isN = e.key === "n" || e.key === "N";
         if (!isArrow && !isFsKey && !isN) return;
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
+        if (isClassNav) { navigateClassFilter(node, e.key === "ArrowLeft" ? -1 : 1); return; }
         if (isModelNav) { navigateModelWidget(node, e.key === "ArrowLeft" ? -1 : 1); return; }
         if (isArrow && (node.civitai_cache.images || []).length < 2) return;
         if (isArrow) navigateCarousel(node, e.key === "ArrowLeft" ? -1 : 1);
@@ -746,6 +886,78 @@ function navigateCarousel(node, dir) {
     if (imgs.length < 2) return;
     node.civitai_image_index = ((node.civitai_image_index || 0) + dir + imgs.length) % imgs.length;
     updatePreviewContent(node);
+}
+
+// Class filter: fetch per-file base model classes once per endpoint, fill the
+// native combo, and filter the main model picker. "All classes" = default,
+// unchanged behaviour.
+async function loadClassFilter(node, opts) {
+    const url = opts?.classesUrl;
+    const cw = node.civitai_classWidget;
+    if (!url || !cw) return;
+    try {
+        let payload = _typesCache[url];
+        if (!payload) {
+            const resp = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}",
+            });
+            if (!resp.ok) return;
+            payload = await resp.json();
+            _typesCache[url] = payload;
+        }
+        const map = {};
+        const bases = new Set();
+        for (const f of payload.files || []) {
+            const b = f.base || "unknown";
+            map[f.name] = b;
+            bases.add(b);
+        }
+        node.civitai_classMap = map;
+        // Capture the unfiltered model list before any filter is applied
+        const mw = node.widgets?.find(x => x.name === node.civitai_opts?.widgetName);
+        if (mw?.options && (!node.civitai_classFilter || node.civitai_classFilter === "All classes")) {
+            node.civitai_allModelValues = (mw.options.values || []).filter(x => typeof x === "string" && x);
+        }
+        const values = ["All classes", ...[...bases].sort()];
+        cw.options.values = values;
+        if (!values.includes(cw.value)) cw.value = "All classes";
+        node.civitai_classFilter = cw.value;
+        applyClassFilter(node);
+    } catch (e) { /* filter is optional — ignore failures */ }
+}
+
+function applyClassFilter(node) {
+    const w = node.widgets?.find(x => x.name === node.civitai_opts?.widgetName);
+    if (!w?.options) return;
+    // Full list = last known unfiltered values (kept fresh by the model callback)
+    const current = (w.options.values || []).filter(v => typeof v === "string" && v);
+    const all = (node.civitai_allModelValues?.length ? node.civitai_allModelValues : current);
+    node.civitai_allModelValues = all;
+    const f = node.civitai_classFilter;
+    const map = node.civitai_classMap || {};
+    const filtered = (f && f !== "All classes") ? all.filter(n => (map[n] || "unknown") === f) : all;
+    w.options.values = filtered.length ? filtered : all;
+    // If the current model no longer belongs to the selected class, auto-select
+    // the first matching model (through the normal callback → panel auto-loads)
+    const val = String(w.value ?? "");
+    if (val && !w.options.values.includes(val)) {
+        w.value = w.options.values[0];
+        if (w.callback) w.callback.call(w, w.value);
+    }
+}
+
+// Alt+Shift+Left/Right: cycle the class filter combo to the previous/next class
+function navigateClassFilter(node, dir) {
+    const cw = node.civitai_classWidget;
+    const values = cw?.options?.values || [];
+    if (values.length < 2) return;
+    const cur = values.indexOf(cw.value);
+    const next = values[((cur < 0 ? 0 : cur) + dir + values.length) % values.length];
+    if (next === cw.value) return;
+    cw.value = next;
+    if (cw.callback) cw.callback.call(cw, next);
 }
 
 // Alt+Left/Right: switch the model dropdown to the previous/next entry
@@ -780,31 +992,68 @@ function toggleGlobalBlur(node) {
 }
 
 function _fsKeyHandler(e) {
-    if (e.key === "Escape") {
+    // Browser/OS essentials are never blocked
+    if (e.key === "F5" || e.key === "F12") return;
+    if (e.ctrlKey && ["r", "R", "t", "T", "w", "W"].includes(e.key)) return;
+
+    const consume = () => {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        closeFullscreen();
+    };
+
+    if (e.key === "Escape") { consume(); closeFullscreen(); return; }
+
+    // Alt+arrows in fullscreen behave exactly like in minified mode:
+    // Alt+Shift+←/→ cycles the class filter, Alt+←/→ switches the model
+    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && e.altKey && _fsNode && !e.ctrlKey && !e.metaKey) {
+        consume();
+        if (e.shiftKey) navigateClassFilter(_fsNode, e.key === "ArrowLeft" ? -1 : 1);
+        else navigateModelWidget(_fsNode, e.key === "ArrowLeft" ? -1 : 1);
+        if (_fsRerender) _fsRerender();
         return;
     }
-    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && _fsNavigate) {
-        // Capture phase + stopImmediatePropagation: the workflow canvas must not
-        // see these arrows while fullscreen is open (no focus/selection drift)
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        _fsNavigate(e.key === "ArrowLeft" ? -1 : 1);
+
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        // Never reach the workflow canvas while fullscreen is open (no focus drift)
+        consume();
+        if (_fsNavigate) _fsNavigate(e.key === "ArrowLeft" ? -1 : 1);
+        else if (_fsMode === "text" && _fsContent) {
+            // Text fullscreen: left/right scroll horizontal overflow
+            _fsContent.scrollLeft += (e.key === "ArrowLeft" ? -1 : 1) * 80;
+        }
         return;
     }
+
     const isN = e.key === "n" || e.key === "N";
-    if (isN && _fsNode) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
+    if (isN && _fsNode && !e.shiftKey) {
+        consume();
         if (e.altKey && !e.ctrlKey && !e.metaKey) unblurCurrentImage(_fsNode);
         else if ((e.ctrlKey || e.metaKey) && e.altKey) toggleGlobalBlur(_fsNode);
         if (_fsRerender) _fsRerender();
+        return;
     }
+
+    // F / D while fullscreen is open: switch between image and description fullscreen
+    const isF = e.key === "f" || e.key === "F";
+    const isD = e.key === "d" || e.key === "D";
+    if ((isF || isD) && _fsNode && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        consume();
+        if (isF) _fsNode.civitai_previewFullBtn?.click();
+        else _fsNode.civitai_descFullBtn?.click();
+        return;
+    }
+
+    // Scroll keys keep their default behavior (scroll the focused fullscreen
+    // content) but must not reach the main layout
+    if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+    }
+
+    // Everything else is swallowed while fullscreen is open
+    consume();
 }
 
 function closeFullscreen() {
@@ -815,30 +1064,33 @@ function closeFullscreen() {
     // Return focus to the owner's preview frame so arrow keys keep working right away
     const owner = _fsNode;
     _fsNode = null;
-    document.removeEventListener("keydown", _fsKeyHandler, true);
+    _fsMode = null;
+    window.removeEventListener("keydown", _fsKeyHandler, true);
     if (owner?.civitai_previewEl) owner.civitai_previewEl.focus();
 }
 
-function openFullscreen(buildContent, onRerender, onNavigate, ownerNode) {
+function openFullscreen(buildContent, onRerender, onNavigate, ownerNode, mode) {
     _fsRerender = onRerender || null;
     _fsNavigate = onNavigate || null;
     _fsNode = ownerNode || null;
+    _fsMode = mode || "media";
     if (!_fsOverlay) {
         _fsOverlay = document.createElement("div");
         _fsOverlay.style.cssText =
             "position:fixed;inset:0;background:rgba(0,0,0,0.92);z-index:99999;" +
             "display:none;align-items:center;justify-content:center;";
         _fsContent = document.createElement("div");
-        _fsContent.style.cssText = "max-width:95vw;max-height:92vh;display:flex;align-items:center;justify-content:center;";
+        _fsContent.tabIndex = -1; // focusable + scrollable so Up/Down scroll the text
+        _fsContent.style.cssText = "max-width:95vw;max-height:92vh;overflow:auto;display:flex;align-items:center;justify-content:center;outline:none;";
         const closeBtn = document.createElement("div");
         closeBtn.textContent = "Close";
         closeBtn.style.cssText = "position:fixed;top:12px;right:16px;background:#2a2a2a;color:#eee;" +
             "border:1px solid #555;border-radius:3px;padding:4px 12px;font:13px sans-serif;cursor:pointer;";
         closeBtn.addEventListener("click", (e) => { e.stopPropagation(); closeFullscreen(); });
         const hint = document.createElement("div");
-        hint.textContent = "←/→ navigate · Alt+←/→ switch model · F image · D text · Alt+N blur/unblur image · Ctrl+Alt+N global blur on/off (resets overlays) · Esc or Close button to exit";
+        hint.textContent = SHORTCUTS.map(sc => sc.keys + " " + sc.short).join(" · ");
         hint.style.cssText = "position:fixed;bottom:10px;left:50%;transform:translateX(-50%);" +
-            "color:#888;font:11px sans-serif;background:rgba(0,0,0,0.5);padding:3px 10px;border-radius:3px;pointer-events:none;";
+            "color:#aaa;font:11px sans-serif;background:rgba(0,0,0,0.5);padding:3px 10px;border-radius:3px;pointer-events:none;";
         _fsOverlay.tabIndex = -1; // focusable so arrow keys work immediately
         _fsOverlay.appendChild(_fsContent);
         _fsOverlay.appendChild(closeBtn);
@@ -850,13 +1102,15 @@ function openFullscreen(buildContent, onRerender, onNavigate, ownerNode) {
     _fsContent.innerHTML = "";
     buildContent(_fsContent);
     _fsOverlay.style.display = "flex";
-    _fsOverlay.focus();
     // Capture phase so our handler runs before any workflow/canvas key handling
-    document.addEventListener("keydown", _fsKeyHandler, true);
+    // Window capture = earliest possible point, before any document-level handler
+    window.addEventListener("keydown", _fsKeyHandler, true);
     // Freeze the canvas selection on the owner node while fullscreen is open
     if (ownerNode && app.canvas?.selectNode) {
         try { app.canvas.selectNode(ownerNode, false); } catch (err) { /* non-fatal */ }
     }
+    // Focus last: selectNode triggers onNodeSelected, which must not steal it back
+    _fsContent.focus(); // arrows up/down scroll the content, left/right navigate
 }
 
 // Dedicated hint for the exact phase where the full SHA256 of the model file
@@ -1068,6 +1322,7 @@ function updatePreviewContent(node) {
             civitai_descEl:descEl, civitai_jsonLabelEl:jsonLabel,
             civitai_jsonEl:jsonEl, civitai_previewEl:preview,
             civitai_previewImg:imgEl, civitai_previewNsfw:nsfw, civitai_nsfwDot:nsfwDot,
+            civitai_classTag:classTag,
             civitai_nsfwBar:nsfwBar, civitai_nsfwBlurToggle:blurToggle,
             civitai_nsfwReset:resetLink,
             civitai_previewPagination:pag, civitai_previewArrowL:al,
@@ -1141,10 +1396,10 @@ function updatePreviewContent(node) {
         jsonEl.textContent = "";
     }
 
-    if (!c) { preview.style.display = "none"; if (nsfwBar) nsfwBar.style.display = "none"; if (modelLink) modelLink.style.display = "none"; if (previewFullBtn) previewFullBtn.style.display = "none"; if (nsfwDot) nsfwDot.style.display = "none"; return; }
+    if (!c) { preview.style.display = "none"; if (nsfwBar) nsfwBar.style.display = "none"; if (modelLink) modelLink.style.display = "none"; if (previewFullBtn) previewFullBtn.style.display = "none"; if (nsfwDot) nsfwDot.style.display = "none"; if (classTag) classTag.style.display = "none"; return; }
 
     const images = c.images || [];
-    if (!images.length) { preview.style.display = "none"; if (nsfwBar) nsfwBar.style.display = "none"; if (previewFullBtn) previewFullBtn.style.display = "none"; if (nsfwDot) nsfwDot.style.display = "none"; return; }
+    if (!images.length) { preview.style.display = "none"; if (nsfwBar) nsfwBar.style.display = "none"; if (previewFullBtn) previewFullBtn.style.display = "none"; if (nsfwDot) nsfwDot.style.display = "none"; if (classTag) classTag.style.display = "none"; return; }
 
     preview.style.display = "flex";
     if (previewFullBtn) previewFullBtn.style.display = "flex";
@@ -1210,6 +1465,32 @@ function updatePreviewContent(node) {
     nsfw.style.display = nsfwHidden ? "flex" : "none";
     // Red "N" square marks NSFW-classified images, shown even after reveal
     if (nsfwDot) nsfwDot.style.display = info.nsfw ? "block" : "none";
+    // Blue base-class tag on the upper-left, next to the N tag when present.
+    // Shows "baseModel - model name", the name in a lighter font weight.
+    if (classTag) {
+        if (c.baseModel) {
+            classTag.style.display = "block";
+            classTag.style.left = info.nsfw ? "22px" : "4px";
+            classTag.innerHTML = "";
+            classTag.appendChild(document.createTextNode(c.baseModel));
+            if (c.modelName || c.name) {
+                const sep = document.createElement("span");
+                sep.textContent = " - ";
+                sep.style.cssText = "font-weight:normal;opacity:0.85;";
+                const nm = document.createElement("span");
+                nm.textContent = c.modelName || c.name;
+                nm.style.cssText = "font-weight:normal;color:rgba(255,255,255,0.75);";
+                classTag.appendChild(sep);
+                classTag.appendChild(nm);
+            }
+        } else {
+            classTag.style.display = "none";
+        }
+    }
+
+    // Keep this node's fullscreen overlay in sync with panel updates
+    // (e.g. after a model/class switch via keyboard)
+    if (_fsOverlay && _fsOverlay.style.display === "flex" && _fsNode === node && _fsRerender) _fsRerender();
 }
 
 function _setImageCache(key, img) {

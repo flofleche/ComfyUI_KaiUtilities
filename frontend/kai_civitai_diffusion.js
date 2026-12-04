@@ -10,5 +10,6 @@ registerCivitaiPanel({
     fetchUrl: "/kai/civitai/diffusion/fetch",
     peekUrl: "/kai/civitai/diffusion/peek",
     hashStatusUrl: "/kai/civitai/diffusion/hash-status",
+    classesUrl: "/kai/civitai/diffusion/classes",
     fetchBodyKey: "unet_name",
 });

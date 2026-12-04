@@ -8,5 +8,6 @@ registerCivitaiPanel({
     fetchUrl: "/kai/civitai/fetch",
     peekUrl: "/kai/civitai/peek",
     hashStatusUrl: "/kai/civitai/hash-status",
+    classesUrl: "/kai/civitai/classes",
     fetchBodyKey: "lora_name",
 });

@@ -337,6 +337,35 @@ async def hash_status_civitai_diffusion_info(request):
     return await _hash_status_handler(request, "diffusion_models", "unet_name")
 
 
+async def _classes_handler(request, category: str):
+    """Per-file base model class (e.g. "Flux.1 D", "SDXL 1.0") for a category,
+    from the disk cache (no internet). Files without cached metadata report
+    "unknown". Hashes come from the disk-persisted hash map, so this is fast
+    after the first run."""
+    files = []
+    for name in folder_paths.get_filename_list(category):
+        base = "unknown"
+        try:
+            path = folder_paths.get_full_path_or_raise(category, name)
+            file_hash = await compute_file_hash(path)
+            cached = cache_manager.read_cache(file_hash)
+            base = (cached or {}).get("baseModel") or "unknown"
+        except Exception:
+            pass
+        files.append({"name": name, "base": base})
+    return web.json_response({"files": files})
+
+
+async def classes_civitai_info(request):
+    """POST /kai/civitai/classes — per-file base model class for models/loras"""
+    return await _classes_handler(request, "loras")
+
+
+async def classes_civitai_diffusion_info(request):
+    """POST /kai/civitai/diffusion/classes — per-file base model class for diffusion models"""
+    return await _classes_handler(request, "diffusion_models")
+
+
 async def peek_civitai_info(request):
     """POST /kai/civitai/peek — body: {"lora_name": ...}"""
     return await _peek_handler(request, "loras", "lora_name")
@@ -416,5 +445,7 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
     PromptServer.instance.routes.post("/kai/civitai/diffusion/peek")(peek_civitai_diffusion_info)
     PromptServer.instance.routes.post("/kai/civitai/hash-status")(hash_status_civitai_info)
     PromptServer.instance.routes.post("/kai/civitai/diffusion/hash-status")(hash_status_civitai_diffusion_info)
+    PromptServer.instance.routes.post("/kai/civitai/classes")(classes_civitai_info)
+    PromptServer.instance.routes.post("/kai/civitai/diffusion/classes")(classes_civitai_diffusion_info)
     PromptServer.instance.routes.get("/kai/civitai/cache/{hash}")(get_cache)
     PromptServer.instance.routes.get("/kai/civitai/image/{hash}/{index}")(get_image)
