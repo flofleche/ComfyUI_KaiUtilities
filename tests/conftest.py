@@ -45,12 +45,17 @@ class _UNETLoader:
         return ("model_out",)
 
 
+class _CLIPLoader:
+    def load_clip(self, clip_name, type="stable_diffusion", device="default"):
+        return ("clip_out",)
+
+
 def _raise_not_found(name):
     raise FileNotFoundError(name)
 
 
 _stub_if_missing("server", {"PromptServer": None})
-_stub_if_missing("nodes", {"LoraLoader": _LoraLoader, "UNETLoader": _UNETLoader})
+_stub_if_missing("nodes", {"LoraLoader": _LoraLoader, "UNETLoader": _UNETLoader, "CLIPLoader": _CLIPLoader})
 _stub_if_missing("folder_paths", {
     "get_filename_list": lambda category: [],
     "get_full_path_or_raise": lambda category, name: _raise_not_found(name),

@@ -12,6 +12,7 @@ from ComfyUI_KaiUtilities import (
     _normalize_civitai_response,
     fetch_civitai_info,
     fetch_civitai_diffusion_info,
+    fetch_civitai_text_encoder_info,
     get_cache,
     get_image,
 )
@@ -259,6 +260,40 @@ class TestFetchCivitaiDiffusionInfo:
                 with patch("ComfyUI_KaiUtilities.compute_file_hash", side_effect=RuntimeError("hash failed")):
                     response = _run_async(fetch_civitai_diffusion_info(mock_request))
         mock_path.assert_called_once_with("diffusion_models", "model.safetensors")
+        assert response.status == 500
+        body = json.loads(response.text)
+        assert "Hash failed" in body["error"]
+
+
+class TestFetchCivitaiTextEncoderInfo:
+    def test_missing_clip_name(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={})
+        response = _run_async(fetch_civitai_text_encoder_info(mock_request))
+        assert response.status == 400
+        body = json.loads(response.text)
+        assert "Missing clip_name" in body["error"]
+
+    def test_invalid_clip_name(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"clip_name": "nonexistent.safetensors"})
+        with patch("folder_paths.get_filename_list", return_value=["valid.safetensors"]) as mock_list:
+            response = _run_async(fetch_civitai_text_encoder_info(mock_request))
+
+        mock_list.assert_called_once_with("text_encoders")
+        assert response.status == 400
+        body = json.loads(response.text)
+        assert "Invalid clip_name" in body["error"]
+
+    def test_resolves_path_in_text_encoders_category(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"clip_name": "clip_l.safetensors"})
+        with patch("folder_paths.get_filename_list", return_value=["clip_l.safetensors"]):
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/clip_l.safetensors") as mock_path:
+                with patch("ComfyUI_KaiUtilities.compute_file_hash", side_effect=RuntimeError("hash failed")):
+                    response = _run_async(fetch_civitai_text_encoder_info(mock_request))
+
+        mock_path.assert_called_once_with("text_encoders", "clip_l.safetensors")
         assert response.status == 500
         body = json.loads(response.text)
         assert "Hash failed" in body["error"]

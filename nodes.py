@@ -4,7 +4,7 @@ import os
 import folder_paths
 
 # Import parent loaders from ComfyUI built-in nodes
-from nodes import LoraLoader, UNETLoader
+from nodes import CLIPLoader, LoraLoader, UNETLoader
 
 from .cache_manager import cache_manager
 
@@ -103,6 +103,36 @@ class KaiCivitaiDiffusionModelLoader(UNETLoader):
 
         trigger_words, civitai_json = _civitai_extras_for_file(unet_path)
         return (model_out, trigger_words, civitai_json)
+
+
+class KaiCivitaiTextEncoderLoader(CLIPLoader):
+    """CLIPLoader for text encoders (models/text_encoders, models/clip),
+    plus Civitai metadata (trigger words / JSON) when the file was fetched."""
+
+    @classmethod
+    def INPUT_TYPES(s):
+        # Reuse the built-in CLIPLoader inputs (clip_name, type, device) so the
+        # clip-type list stays in sync with the running ComfyUI version.
+        return CLIPLoader.INPUT_TYPES()
+
+    RETURN_TYPES = ("CLIP", "STRING", "STRING")
+    RETURN_NAMES = ("clip", "trigger_words", "civitai_json")
+    FUNCTION = "load_clip_with_info"
+    CATEGORY = "KaiUtilities/loaders"
+
+    def load_clip_with_info(self, clip_name, type="stable_diffusion", device="default"):
+        # Load the text encoder using parent logic
+        (clip_out,) = self.load_clip(clip_name, type=type, device=device)
+
+        # Get cached info if available (node does NOT auto-fetch; user must click button)
+        try:
+            clip_path = folder_paths.get_full_path_or_raise("text_encoders", clip_name)
+        except (FileNotFoundError, KeyError):
+            # If path resolution fails, still return the CLIP with empty extras
+            return (clip_out, "", "")
+
+        trigger_words, civitai_json = _civitai_extras_for_file(clip_path)
+        return (clip_out, trigger_words, civitai_json)
 
 
 class TextLineCount:

@@ -17,6 +17,7 @@ WEB_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fronte
 from .nodes import (
     KaiCivitaiDiffusionModelLoader,
     KaiCivitaiLoRALoader,
+    KaiCivitaiTextEncoderLoader,
     TextLineCount,
     SaveAudioSilent,
 )
@@ -24,12 +25,14 @@ from .nodes import (
 NODE_CLASS_MAPPINGS = {
     "KaiCivitaiLoRALoader": KaiCivitaiLoRALoader,
     "KaiCivitaiDiffusionModelLoader": KaiCivitaiDiffusionModelLoader,
+    "KaiCivitaiTextEncoderLoader": KaiCivitaiTextEncoderLoader,
     "TextLineCount": TextLineCount,
     "SaveAudioSilent": SaveAudioSilent,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "KaiCivitaiLoRALoader": "Kai Civitai LoRA Loader",
     "KaiCivitaiDiffusionModelLoader": "Kai Civitai Diffusion Model Loader",
+    "KaiCivitaiTextEncoderLoader": "Kai Civitai Text Encoder Loader",
     "TextLineCount": "Text Line Count",
     "SaveAudioSilent": "Save Audio (Silent)",
 }
@@ -386,6 +389,26 @@ async def fetch_civitai_diffusion_info(request):
     return await _fetch_handler(request, "diffusion_models", "unet_name")
 
 
+async def hash_status_civitai_text_encoder_info(request):
+    """POST /kai/civitai/text_encoder/hash-status — body: {"clip_name": ...}"""
+    return await _hash_status_handler(request, "text_encoders", "clip_name")
+
+
+async def classes_civitai_text_encoder_info(request):
+    """POST /kai/civitai/text_encoder/classes — per-file base model class for text encoders"""
+    return await _classes_handler(request, "text_encoders")
+
+
+async def peek_civitai_text_encoder_info(request):
+    """POST /kai/civitai/text_encoder/peek — body: {"clip_name": ...}"""
+    return await _peek_handler(request, "text_encoders", "clip_name")
+
+
+async def fetch_civitai_text_encoder_info(request):
+    """POST /kai/civitai/text_encoder/fetch — body: {"clip_name": ..., "force": bool}"""
+    return await _fetch_handler(request, "text_encoders", "clip_name")
+
+
 async def get_cache(request):
     hash_val = request.match_info["hash"]
     cached = cache_manager.read_cache(hash_val)
@@ -447,5 +470,9 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
     PromptServer.instance.routes.post("/kai/civitai/diffusion/hash-status")(hash_status_civitai_diffusion_info)
     PromptServer.instance.routes.post("/kai/civitai/classes")(classes_civitai_info)
     PromptServer.instance.routes.post("/kai/civitai/diffusion/classes")(classes_civitai_diffusion_info)
+    PromptServer.instance.routes.post("/kai/civitai/text_encoder/fetch")(fetch_civitai_text_encoder_info)
+    PromptServer.instance.routes.post("/kai/civitai/text_encoder/peek")(peek_civitai_text_encoder_info)
+    PromptServer.instance.routes.post("/kai/civitai/text_encoder/hash-status")(hash_status_civitai_text_encoder_info)
+    PromptServer.instance.routes.post("/kai/civitai/text_encoder/classes")(classes_civitai_text_encoder_info)
     PromptServer.instance.routes.get("/kai/civitai/cache/{hash}")(get_cache)
     PromptServer.instance.routes.get("/kai/civitai/image/{hash}/{index}")(get_image)
