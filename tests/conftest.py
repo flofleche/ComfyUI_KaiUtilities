@@ -21,7 +21,7 @@ _pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _pkg_parent not in sys.path:
     sys.path.insert(0, _pkg_parent)
 importlib.import_module("ComfyUI_KaiUtilities")
-for _sub in ("civitai_client", "cache_manager", "config"):
+for _sub in ("civitai_client", "huggingface_client", "cache_manager", "config"):
     sys.modules.setdefault(_sub, importlib.import_module(f"ComfyUI_KaiUtilities.{_sub}"))
 
 

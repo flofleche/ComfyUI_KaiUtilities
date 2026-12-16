@@ -6,19 +6,23 @@ import folder_paths
 # Import parent loaders from ComfyUI built-in nodes
 from nodes import CLIPLoader, LoraLoader, UNETLoader
 
-from .cache_manager import cache_manager
+from .cache_manager import cache_manager, get_cache_manager
 
 
-def _civitai_extras_for_file(file_path: str) -> tuple[str, str]:
-    """Look up the Civitai cache for a model file. Returns (trigger_words, civitai_json).
+def _model_extras_for_file(file_path: str) -> tuple[str, str]:
+    """Look up the metadata cache for a model file. Returns (trigger_words, cache_json).
 
-    Defensive: any failure returns empty extras so the node never crashes.
+    Reads the civitai cache first, then falls back to the huggingface cache
+    (same file hash, one entry per source). Defensive: any failure returns
+    empty extras so the node never crashes.
     """
     # Use sync cache lookup because ComfyUI node FUNCTIONs run synchronously
     # in worker threads (not in the async event loop). The sync hash function
     # is safe here because worker threads can block on file I/O.
     try:
         cache = cache_manager.get_cache_for_file_sync(file_path)
+        if cache is None:
+            cache = get_cache_manager("huggingface").get_cache_for_file_sync(file_path)
     except Exception:
         return "", ""
     if not cache:
@@ -65,7 +69,7 @@ class KaiCivitaiLoRALoader(LoraLoader):
             # If path resolution fails, still return LoRA outputs with empty extras
             return (model_out, clip_out, "", "")
 
-        trigger_words, civitai_json = _civitai_extras_for_file(lora_path)
+        trigger_words, civitai_json = _model_extras_for_file(lora_path)
         return (model_out, clip_out, trigger_words, civitai_json)
 
 
@@ -101,7 +105,7 @@ class KaiCivitaiDiffusionModelLoader(UNETLoader):
             # If path resolution fails, still return the model with empty extras
             return (model_out, "", "")
 
-        trigger_words, civitai_json = _civitai_extras_for_file(unet_path)
+        trigger_words, civitai_json = _model_extras_for_file(unet_path)
         return (model_out, trigger_words, civitai_json)
 
 
@@ -131,7 +135,7 @@ class KaiCivitaiTextEncoderLoader(CLIPLoader):
             # If path resolution fails, still return the CLIP with empty extras
             return (clip_out, "", "")
 
-        trigger_words, civitai_json = _civitai_extras_for_file(clip_path)
+        trigger_words, civitai_json = _model_extras_for_file(clip_path)
         return (clip_out, trigger_words, civitai_json)
 
 

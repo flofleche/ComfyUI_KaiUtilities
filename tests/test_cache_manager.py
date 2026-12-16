@@ -96,3 +96,62 @@ class TestCacheManager:
         with patch("cache_manager._import_compute_file_hash_sync", return_value=mock_hash_fn):
             result = manager.get_cache_for_file_sync("/missing/file.safetensors")
             assert result is None
+
+
+class TestPerSourceManagers:
+    def test_get_cache_manager_returns_per_source_dirs(self):
+        from cache_manager import SOURCES, get_cache_manager
+        civitai = get_cache_manager("civitai")
+        hf = get_cache_manager("huggingface")
+        assert civitai is not hf
+        assert civitai.cache_dir.endswith(os.path.join("cache", "civitai"))
+        assert hf.cache_dir.endswith(os.path.join("cache", "huggingface"))
+        assert set(SOURCES) == {"civitai", "huggingface"}
+
+    def test_get_cache_manager_is_singleton_per_source(self):
+        from cache_manager import get_cache_manager
+        assert get_cache_manager("huggingface") is get_cache_manager("huggingface")
+
+    def test_get_cache_manager_rejects_unknown_source(self):
+        from cache_manager import get_cache_manager
+        with pytest.raises(ValueError):
+            get_cache_manager("scam-site")
+
+    def test_default_singleton_is_civitai(self):
+        import cache_manager as cm_mod
+        assert cm_mod.cache_manager is cm_mod.get_cache_manager("civitai")
+
+    def test_any_source_fallback_order(self):
+        import cache_manager as cm_mod
+        hf_data = {"hash": "h", "source": "huggingface"}
+        civitai_mgr = MagicMock()
+        civitai_mgr.get_cache_for_file_sync = MagicMock(return_value=None)
+        hf_mgr = MagicMock()
+        hf_mgr.get_cache_for_file_sync = MagicMock(return_value=hf_data)
+
+        def fake_get(source="civitai"):
+            return {"civitai": civitai_mgr, "huggingface": hf_mgr}[source]
+
+        with patch.object(cm_mod, "get_cache_manager", side_effect=fake_get):
+            assert cm_mod.get_cache_for_file_any_source("/fake/x.safetensors") == hf_data
+
+    def test_any_source_prefers_civitai(self):
+        import cache_manager as cm_mod
+        civitai_data = {"hash": "h", "source": "civitai"}
+        civitai_mgr = MagicMock()
+        civitai_mgr.get_cache_for_file_sync = MagicMock(return_value=civitai_data)
+        hf_mgr = MagicMock()
+        hf_mgr.get_cache_for_file_sync = MagicMock(return_value={"source": "huggingface"})
+
+        def fake_get(source="civitai"):
+            return {"civitai": civitai_mgr, "huggingface": hf_mgr}[source]
+
+        with patch.object(cm_mod, "get_cache_manager", side_effect=fake_get):
+            assert cm_mod.get_cache_for_file_any_source("/fake/x.safetensors") == civitai_data
+
+    def test_any_source_swallows_errors_and_returns_none(self):
+        import cache_manager as cm_mod
+        bad_mgr = MagicMock()
+        bad_mgr.get_cache_for_file_sync = MagicMock(side_effect=RuntimeError("boom"))
+        with patch.object(cm_mod, "get_cache_manager", return_value=bad_mgr):
+            assert cm_mod.get_cache_for_file_any_source("/fake/x.safetensors") is None

@@ -344,3 +344,33 @@ class TestKaiCivitaiTextEncoderLoader:
                 result = node.load_clip_with_info("clip_l.safetensors")
 
         assert result == ("clip_out", "", "")
+
+
+class TestNodeSourceFallback:
+    def test_huggingface_cache_used_when_civitai_miss(self):
+        """Node reads the HF cache entry when the civitai cache has none."""
+        node = KaiCivitaiLoRALoader()
+        node.load_lora = MagicMock(return_value=("model_out", "clip_out"))
+        hf_data = {"hash": "abc123", "source": "huggingface", "triggerWords": ["hfword"]}
+        hf_manager = MagicMock()
+        hf_manager.get_cache_for_file_sync = MagicMock(return_value=hf_data)
+        with patch("ComfyUI_KaiUtilities.nodes.cache_manager") as mock_civ:
+            mock_civ.get_cache_for_file_sync = MagicMock(return_value=None)
+            with patch("ComfyUI_KaiUtilities.nodes.get_cache_manager", return_value=hf_manager) as mock_get:
+                with patch("folder_paths.get_full_path_or_raise", return_value="/fake/lora.safetensors"):
+                    result = node.load_lora_with_info("m", "c", "lora.safetensors", 1.0, 1.0)
+        mock_get.assert_called_with("huggingface")
+        assert result == ("model_out", "clip_out", "hfword", json.dumps(hf_data))
+
+    def test_civitai_cache_wins_over_huggingface(self):
+        """When both sources have an entry, the civitai one is returned."""
+        node = KaiCivitaiLoRALoader()
+        node.load_lora = MagicMock(return_value=("model_out", "clip_out"))
+        civ_data = {"hash": "abc123", "source": "civitai", "triggerWords": ["civword"]}
+        with patch("ComfyUI_KaiUtilities.nodes.cache_manager") as mock_civ:
+            mock_civ.get_cache_for_file_sync = MagicMock(return_value=civ_data)
+            with patch("ComfyUI_KaiUtilities.nodes.get_cache_manager") as mock_get:
+                with patch("folder_paths.get_full_path_or_raise", return_value="/fake/lora.safetensors"):
+                    result = node.load_lora_with_info("m", "c", "lora.safetensors", 1.0, 1.0)
+        mock_get.assert_not_called()
+        assert result[2] == "civword"

@@ -153,13 +153,17 @@ async def fetch_model_by_id(model_id) -> dict:
         return await response.json()
 
 
-async def download_image(url: str, dest_path: str) -> bool:
+async def download_image(url: str, dest_path: str, session=None, proxy: str | None = None) -> bool:
     """Download an image from URL to dest_path.
 
-    Returns True on success, False on failure.
+    Returns True on success, False on failure. By default uses the shared
+    Civitai session/proxy; pass session=/proxy= to download from another
+    source (e.g. Hugging Face) with its own session and proxy settings.
     """
-    session = get_session()
-    proxy = get_proxy_url()
+    if session is None:
+        session = get_session()
+    if proxy is None:
+        proxy = get_proxy_url()
     kwargs = {}
     if proxy:
         kwargs["proxy"] = proxy

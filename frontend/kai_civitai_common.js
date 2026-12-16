@@ -3,7 +3,15 @@ import { app } from "../../scripts/app.js";
 // Shared Civitai panel for the Kai loader nodes. Each entry file
 // (kai_civitai_lora.js / kai_civitai_diffusion.js) calls registerCivitaiPanel()
 // with its own extension name, node name, widget name and fetch endpoint.
-const API_BASE = "/kai/civitai";
+// Metadata source: "civitai" (default) or "huggingface", persisted globally in
+// localStorage. All POST bodies carry `source`; cache/media URLs are served
+// from /kai/{source}/... (one disk cache directory per source).
+const SOURCE_LS_KEY = "kai_panel_source";
+const SOURCES = { civitai: "Civitai", huggingface: "HuggingFace" };
+const DEFAULT_SOURCE = "civitai";
+function getSource(node) { return node?.civitai_source || DEFAULT_SOURCE; }
+function sourceLabel(node) { return SOURCES[getSource(node)] || SOURCES[DEFAULT_SOURCE]; }
+function withSource(node, payload) { return Object.assign({ source: getSource(node) }, payload); }
 const PREVIEW_HEIGHT = 200;
 const MAX_IMAGE_CACHE = 50;
 const _imageCacheKeys = [];
@@ -141,6 +149,27 @@ function addCivitaiWidgets(node, opts) {
     node.civitai_button = node.addWidget("button", "fetch", "Fetch Civitai Info", () => {
         doFetch(node, node.civitai_cache !== null, opts);
     }, { serialize: false });
+
+    // Metadata source selector (Civitai / Hugging Face), persisted globally.
+    // Switching source reloads the disk cache, class filter and media of that source.
+    node.civitai_source = (() => {
+        try { return localStorage.getItem(SOURCE_LS_KEY) || DEFAULT_SOURCE; } catch (e) { return DEFAULT_SOURCE; }
+    })();
+    const sourceWidget = node.addWidget("combo", "source", SOURCES[node.civitai_source] || SOURCES[DEFAULT_SOURCE], (v) => {
+        node.civitai_source = v === SOURCES.huggingface ? "huggingface" : "civitai";
+        try { localStorage.setItem(SOURCE_LS_KEY, node.civitai_source); } catch (e) { /* private mode */ }
+        node.civitai_cache = null;
+        node.civitai_image_index = 0;
+        node.civitai_nsfw_unblurred = {};
+        updateButtonLabel(node);
+        updatePreviewContent(node);
+        autoLoadCache(node, opts);
+        loadClassFilter(node, opts);
+    }, { values: Object.values(SOURCES) });
+    const btnIdx = node.widgets.indexOf(node.civitai_button);
+    if (btnIdx >= 0) node.widgets.splice(btnIdx + 1, 0, sourceWidget);
+    else node.widgets.push(sourceWidget);
+    updateButtonLabel(node);
 
     // Button hover highlight
     const btnEl = node.civitai_button?.inputEl || node.civitai_button?.element;
@@ -489,7 +518,7 @@ function addCivitaiWidgets(node, opts) {
             if (!info) return;
             const imgIdx = images.findIndex(im => im.url === info.url);
             if (imgIdx < 0) return;
-            const mediaUrl = `${API_BASE}/image/${c.hash}/${imgIdx}`;
+            const mediaUrl = `/kai/${c && c.source ? c.source : getSource(node)}/image/${c.hash}/${imgIdx}`;
             const nsfwHidden = !!(node.civitai_nsfw_blur !== false && info.nsfw && !node.civitai_nsfw_unblurred[i]);
             let media;
             if (info.type === "video" || _isVideoUrl(info.url || "")) {
@@ -796,7 +825,7 @@ async function startPrecache(node, opts) {
                 const resp = await fetch(opts.fetchUrl, {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ [opts.fetchBodyKey]: name, force: false }),
+                    body: JSON.stringify(withSource(node, { [opts.fetchBodyKey]: name, force: false })),
                 });
                 if (!resp.ok) {
                     errors.push(`${name}: HTTP ${resp.status}`);
@@ -896,16 +925,18 @@ async function loadClassFilter(node, opts) {
     const cw = node.civitai_classWidget;
     if (!url || !cw) return;
     try {
-        let payload = _typesCache[url];
+        // Class lists come from the per-source disk cache: key the memo by source
+        const cacheKey = `${url}::${getSource(node)}`;
+        let payload = _typesCache[cacheKey];
         if (!payload) {
             const resp = await fetch(url, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: "{}",
+                body: JSON.stringify(withSource(node, {})),
             });
             if (!resp.ok) return;
             payload = await resp.json();
-            _typesCache[url] = payload;
+            _typesCache[cacheKey] = payload;
         }
         const map = {};
         const bases = new Set();
@@ -1121,7 +1152,7 @@ async function hintIfHashing(node, opts, requestedModel, signal) {
         const resp = await fetch(opts.hashStatusUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ [opts.fetchBodyKey]: requestedModel }),
+            body: JSON.stringify(withSource(node, { [opts.fetchBodyKey]: requestedModel })),
             signal,
         });
         if (resp.ok) {
@@ -1159,7 +1190,7 @@ async function autoLoadCache(node, opts, attempt) {
         const resp = await fetch(opts.peekUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ [opts.fetchBodyKey]: requestedModel }),
+            body: JSON.stringify(withSource(node, { [opts.fetchBodyKey]: requestedModel })),
         });
         if (stale()) return;
         // 400/404 here just means "no usable cache entry" (e.g. widget value not
@@ -1168,7 +1199,7 @@ async function autoLoadCache(node, opts, attempt) {
         const peek = await resp.json();
         if (stale()) return;
         if (!peek.exists || !peek.data) {
-            setFetchStatus(node, "No cache — press Fetch to retrieve from Civitai");
+            setFetchStatus(node, `No cache — press Fetch to retrieve from ${sourceLabel(node)}`);
             return;
         }
         // Only display if the model is still the selected one
@@ -1219,7 +1250,7 @@ async function doFetch(node, force, opts) {
             setFetchStatus(node, "Retrieving from cache...", { sticky: true });
             await hintIfHashing(node, opts, requestedModel, controller.signal);
             const peekStart = Date.now();
-            const peekResp = await postJson(opts.peekUrl, { [opts.fetchBodyKey]: requestedModel });
+            const peekResp = await postJson(opts.peekUrl, withSource(node, { [opts.fetchBodyKey]: requestedModel }));
             if (peekResp.ok) {
                 const peek = await peekResp.json();
                 if (peek.exists && peek.data) {
@@ -1239,9 +1270,9 @@ async function doFetch(node, force, opts) {
             if (elapsed < 400) await new Promise(r => setTimeout(r, 400 - elapsed));
         }
 
-        // Phase 2: real internet call to Civitai
-        setFetchStatus(node, "Fetching from civit...", { sticky: true });
-        const resp = await postJson(opts.fetchUrl, { [opts.fetchBodyKey]: requestedModel, force });
+        // Phase 2: real internet call to the selected source
+        setFetchStatus(node, `Fetching from ${sourceLabel(node).toLowerCase()}...`, { sticky: true });
+        const resp = await postJson(opts.fetchUrl, withSource(node, { [opts.fetchBodyKey]: requestedModel, force }));
 
         if (!resp.ok) {
             const errText = await resp.text();
@@ -1261,7 +1292,7 @@ async function doFetch(node, force, opts) {
                 node.civitai_cache = data.data;
                 node.civitai_image_index = 0;
                 node.civitai_nsfw_unblurred = {};
-                setFetchStatus(node, data.cached ? "Loaded from cache" : "Fetched from Civitai");
+                setFetchStatus(node, data.cached ? "Loaded from cache" : `Fetched from ${sourceLabel(node)}`);
             }
             updateButtonLabel(node);
             updatePreviewContent(node);
@@ -1275,7 +1306,7 @@ async function doFetch(node, force, opts) {
             const offline = e instanceof TypeError;
             if (isCurrent()) {
                 setFetchStatus(node, offline
-                    ? "Internet connection down — cannot reach Civitai"
+                    ? `Internet connection down — cannot reach ${sourceLabel(node)}`
                     : `Fetch failed: ${e.message || e}`, { error: true });
             }
         }
@@ -1293,7 +1324,7 @@ async function doFetch(node, force, opts) {
 
 function updateButtonLabel(node, override) {
     if (override) { node.civitai_button.name = override; return; }
-    node.civitai_button.name = node.civitai_cache ? "Refresh" : "Fetch Civitai Info";
+    node.civitai_button.name = node.civitai_cache ? "Refresh" : `Fetch ${sourceLabel(node)} Info`;
 }
 
 // Show a transient hint in the panel. Sticky messages (the "Fetching..." one)
@@ -1343,9 +1374,13 @@ function updatePreviewContent(node) {
         modelEl.textContent = "";
     }
 
-    // Civitai page link from the cached modelId
+    // Page link from the cached modelId, on the source the entry came from
     if (c?.modelId) {
-        modelLink.href = `https://civitai.com/models/${c.modelId}`;
+        const src = c.source === "huggingface" ? "huggingface" : "civitai";
+        modelLink.href = src === "huggingface"
+            ? `https://huggingface.co/${c.modelId}`
+            : `https://civitai.com/models/${c.modelId}`;
+        modelLink.textContent = src === "huggingface" ? "View on HuggingFace" : "View on Civitai";
         modelLink.style.display = "inline-block";
     } else {
         modelLink.style.display = "none";
@@ -1425,7 +1460,7 @@ function updatePreviewContent(node) {
 
     const imgIdx = images.findIndex(im => im.url === info.url);
     if (imgIdx < 0) return;
-    const mediaUrl = `${API_BASE}/image/${c.hash}/${imgIdx}`;
+    const mediaUrl = `/kai/${c && c.source ? c.source : getSource(node)}/image/${c.hash}/${imgIdx}`;
     const vid = node.civitai_previewVideo;
     // Real NSFW blur: the media element itself is blurred until the user clicks to reveal
     // (scale hides the transparent edges the blur leaves around the image)
@@ -1513,7 +1548,7 @@ async function copyPreviewImage(node) {
     if (!info || info.type === "video" || _isVideoUrl(info.url || "")) return;
     const imgIdx = images.findIndex(im => im.url === info.url);
     if (imgIdx < 0) return;
-    const mediaUrl = `${API_BASE}/image/${c.hash}/${imgIdx}`;
+    const mediaUrl = `/kai/${c && c.source ? c.source : getSource(node)}/image/${c.hash}/${imgIdx}`;
     flash(node.civitai_previewEl, true); // ring feedback on attempt, like the trigger chips
     try {
         const resp = await fetch(mediaUrl);

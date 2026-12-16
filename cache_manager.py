@@ -92,6 +92,38 @@ class CacheManager:
         return os.path.join(self.cache_dir, hash_val, f"preview_{index}.{ext}")
 
 
-# Module-level singleton
-_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "civitai")
-cache_manager = CacheManager(_CACHE_DIR)
+# Metadata sources. Each source gets its own cache directory so the same file
+# hash can have one entry per source (a file may exist on both Civitai and
+# Hugging Face). The hash map (cache/hashes.json) is shared: it is source-agnostic.
+SOURCES = ("civitai", "huggingface")
+
+_CACHE_BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+_managers: dict[str, "CacheManager"] = {}
+
+
+def get_cache_manager(source: str = "civitai") -> "CacheManager":
+    """Per-source cache manager singleton (one directory per source)."""
+    if source not in SOURCES:
+        raise ValueError(f"Unknown source {source!r} (expected one of {SOURCES})")
+    if source not in _managers:
+        _managers[source] = CacheManager(os.path.join(_CACHE_BASE, source))
+    return _managers[source]
+
+
+# Module-level singleton (civitai) — kept for backward compatibility
+cache_manager = get_cache_manager("civitai")
+
+
+def get_cache_for_file_any_source(path: str) -> dict | None:
+    """Node-side lookup: civitai cache first, then huggingface (same file hash).
+
+    Returns the first non-None entry, or None. Never raises.
+    """
+    for source in SOURCES:
+        try:
+            data = get_cache_manager(source).get_cache_for_file_sync(path)
+        except Exception:
+            continue
+        if data is not None:
+            return data
+    return None

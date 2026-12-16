@@ -2,5 +2,10 @@
   "civitai": {
     "proxy": "http://127.0.0.1:7890",
     "timeout_seconds": 30
+  },
+  "huggingface": {
+    "token": "hf_...",
+    "proxy": null,
+    "timeout_seconds": null
   }
 }

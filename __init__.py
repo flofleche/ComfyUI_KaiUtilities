@@ -8,7 +8,8 @@ import folder_paths
 from aiohttp import web
 
 from .civitai_client import compute_file_hash, download_image
-from .cache_manager import cache_manager
+from .cache_manager import SOURCES, cache_manager, get_cache_manager
+from .huggingface_client import HFNotFoundError
 
 # Frontend JS directory -- ComfyUI serves all files in this dir to the browser
 WEB_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend")
@@ -54,7 +55,16 @@ def _now_iso() -> str:
 
 
 # Bump when the normalized cache schema changes, so old entries are refetched once.
-CACHE_SCHEMA = 3
+# v4 adds the "source" field ("civitai" | "huggingface") to every entry.
+CACHE_SCHEMA = 4
+
+
+def _manager_for(source: str):
+    """Cache manager for a source. Civitai goes through the package-level
+    `cache_manager` singleton (kept patchable in tests)."""
+    if source == "civitai":
+        return cache_manager
+    return get_cache_manager(source)
 
 # Civitai NsfwLevel bitmask (src/server/common/enums.ts): PG=1, PG13=2, R=4, X=8,
 # XXX=16, Blocked=32, unrated=0. Blur only Mature (R) and above — PG13/"Soft"
@@ -147,6 +157,7 @@ def _normalize_civitai_response(raw: dict, file_hash: str) -> dict:
 
     return {
         "schema": CACHE_SCHEMA,
+        "source": "civitai",
         "hash": file_hash,
         "modelId": raw.get("modelId"),
         "name": raw.get("name", ""),
@@ -162,12 +173,105 @@ def _normalize_civitai_response(raw: dict, file_hash: str) -> dict:
     }
 
 
-async def _do_fetch(lora_path: str, file_hash: str, force: bool = False) -> dict:
+def _strip_yaml_frontmatter(text: str) -> str:
+    """Remove the leading --- ... --- YAML block from a model card."""
+    if not text:
+        return ""
+    m = re.match(r"\A---\r?\n.*?\r?\n---\r?\n?", text, re.DOTALL)
+    return text[m.end():] if m else text
+
+
+def _normalize_hf_response(info: dict, match: dict, file_hash: str, description: str, image_entries: list) -> dict:
+    """Convert a Hugging Face model-info response to our cache schema.
+
+    HF has no trigger words and no numeric nsfw level: nsfw comes from the
+    nsfw / not-for-all-audiences tags, baseModel from the base_model: tag.
+    """
+    from .huggingface_client import model_base_model, model_nsfw, resolve_file_url
+
+    repo_id = match["repo_id"]
+    nsfw = model_nsfw(info)
+    card_data = info.get("cardData") or {}
+    images = [
+        {
+            "url": resolve_file_url(repo_id, e.get("path", "")),
+            "local_path": None,
+            "type": "image",
+            "nsfw": nsfw,
+        }
+        for e in image_entries
+    ]
+    return {
+        "schema": CACHE_SCHEMA,
+        "source": "huggingface",
+        "hash": file_hash,
+        "modelId": repo_id,
+        "name": card_data.get("title") or repo_id,
+        "modelName": repo_id,
+        "modelType": info.get("pipeline_tag", ""),
+        "nsfw": nsfw,
+        "description": description,
+        "triggerWords": [],
+        "images": images,
+        "baseModel": model_base_model(info),
+        "downloadUrl": resolve_file_url(repo_id, match["path"]),
+        "fetched_at": _now_iso(),
+    }
+
+
+async def _do_fetch_hf(file_name: str, file_hash: str, force: bool = False) -> dict:
+    """Hugging Face fetch: resolve repo by file name + SHA256 (lfs.oid), then
+    cache the normalized model card + preview images in the HF cache dir."""
+    from . import huggingface_client as hf
+
+    cm = get_cache_manager("huggingface")
+    if not force:
+        cached = cm.read_cache(file_hash)
+        if cached is not None:
+            return {"success": True, "data": cached, "cached": True}
+
+    match = await hf.find_repo_for_file(file_name, file_hash)
+    if match is None:
+        # Only cache a placeholder for not-found, to avoid repeated searches
+        placeholder = {
+            "schema": CACHE_SCHEMA,
+            "source": "huggingface",
+            "hash": file_hash,
+            "error": "No Hugging Face repo matches this file (name + SHA256)",
+            "fetched_at": _now_iso(),
+            "triggerWords": [],
+            "images": [],
+        }
+        cm.write_cache(file_hash, placeholder)
+        raise HFNotFoundError(placeholder["error"])
+
+    repo_id = match["repo_id"]
+    info = await hf.get_model_info(repo_id, full=True)
+    description = _strip_yaml_frontmatter(await hf.get_readme_text(repo_id))
+    image_entries = hf.pick_preview_images(match.get("entries") or [])
+    data = _normalize_hf_response(info, match, file_hash, description, image_entries)
+
+    for i, img in enumerate(data.get("images", [])):
+        dest = cm.get_image_path(file_hash, i, "jpg")
+        if await hf.download_image(img["url"], dest):
+            img["local_path"] = dest
+        else:
+            img["local_path"] = None
+
+    cm.write_cache(file_hash, data)
+    return {"success": True, "data": data, "cached": False}
+
+
+async def _do_fetch(lora_path: str, file_hash: str, force: bool = False, source: str = "civitai", file_name: str | None = None) -> dict:
     """Core fetch logic. Cache always wins: with force=False any disk cache is
     returned as-is (no age limit, no schema gate). Only force=True — the
-    frontend Refresh button — hits the Civitai API and rewrites the cache."""
+    frontend Refresh button — hits the source API and rewrites the cache."""
+    if source == "huggingface":
+        return await _do_fetch_hf(file_name or os.path.basename(lora_path), file_hash, force=force)
+
+    cm = _manager_for(source)
     if not force:
-        cached = cache_manager.read_cache(file_hash)
+        cached = cm.read_cache(file_hash)
         if cached is not None:
             return {"success": True, "data": cached, "cached": True}
 
@@ -181,13 +285,14 @@ async def _do_fetch(lora_path: str, file_hash: str, force: bool = False) -> dict
         if e.status == 404:
             placeholder = {
                 "schema": CACHE_SCHEMA,
+                "source": "civitai",
                 "hash": file_hash,
                 "error": _err_msg(e),
                 "fetched_at": _now_iso(),
                 "triggerWords": [],
                 "images": [],
             }
-            cache_manager.write_cache(file_hash, placeholder)
+            cm.write_cache(file_hash, placeholder)
         raise
     except Exception:
         # Don't cache for network errors, rate limits, etc. -- let user retry
@@ -210,20 +315,32 @@ async def _do_fetch(lora_path: str, file_hash: str, force: bool = False) -> dict
     images = data.get("images", [])
     for i, img in enumerate(images):
         ext = "mp4" if _video_info(img.get("url", "")) else "jpg"
-        dest = cache_manager.get_image_path(file_hash, i, ext)
+        dest = cm.get_image_path(file_hash, i, ext)
         success = await download_image(img["url"], dest)
         if success:
             img["local_path"] = dest
         else:
             img["local_path"] = None
 
-    cache_manager.write_cache(file_hash, data)
+    cm.write_cache(file_hash, data)
 
     return {"success": True, "data": data, "cached": False}
 
 
+def _parse_source(body: dict) -> str | None:
+    """Read and validate the optional "source" field (default civitai).
+
+    Returns the source name, or None when invalid (caller answers 400).
+    """
+    source = body.get("source", "civitai")
+    if source not in SOURCES:
+        return None
+    return source
+
+
 async def _fetch_handler(request, category: str, body_key: str):
-    """Generic Civitai fetch for a model file category ("loras", "diffusion_models", ...)."""
+    """Generic fetch for a model file category ("loras", "diffusion_models", ...)
+    from the requested source ("civitai" by default, or "huggingface")."""
     try:
         body = await request.json()
     except Exception:
@@ -231,6 +348,9 @@ async def _fetch_handler(request, category: str, body_key: str):
 
     file_name = body.get(body_key)
     force = body.get("force", False)
+    source = _parse_source(body)
+    if source is None:
+        return web.json_response({"success": False, "error": "Invalid source (expected civitai or huggingface)"}, status=400)
 
     if not file_name:
         return web.json_response({"success": False, "error": f"Missing {body_key}"}, status=400)
@@ -259,10 +379,20 @@ async def _fetch_handler(request, category: str, body_key: str):
     try:
         async with lock:
             try:
-                result = await _do_fetch(file_path, file_hash, force=force)
+                result = await _do_fetch(file_path, file_hash, force=force, source=source, file_name=file_name)
+            except HFNotFoundError as e:
+                cached = _manager_for(source).read_cache(file_hash)
+                if cached and "error" in cached:
+                    return web.json_response({
+                        "success": False,
+                        "error": str(e),
+                        "data": cached,
+                        "cached": True,
+                    }, status=404)
+                return web.json_response({"success": False, "error": str(e)}, status=404)
             except aiohttp.ClientResponseError as e:
                 if e.status == 404:
-                    cached = cache_manager.read_cache(file_hash)
+                    cached = _manager_for(source).read_cache(file_hash)
                     if cached and "error" in cached:
                         return web.json_response({
                             "success": False,
@@ -286,12 +416,16 @@ async def _fetch_handler(request, category: str, body_key: str):
 
 async def _peek_handler(request, category: str, body_key: str):
     """Return cached metadata for a model file WITHOUT any internet call, so the
-    frontend can show "Retrieving from cache" before a real fetch starts."""
+    frontend can show "Retrieving from cache" before a real fetch starts.
+    Reads the cache of the requested source (default civitai)."""
     try:
         body = await request.json()
     except Exception:
         return web.json_response({"exists": False}, status=400)
 
+    source = _parse_source(body)
+    if source is None:
+        return web.json_response({"exists": False}, status=400)
     file_name = body.get(body_key)
     if not file_name:
         return web.json_response({"exists": False}, status=400)
@@ -303,7 +437,7 @@ async def _peek_handler(request, category: str, body_key: str):
     except Exception:
         return web.json_response({"exists": False}, status=400)
 
-    cached = cache_manager.read_cache(file_hash)
+    cached = _manager_for(source).read_cache(file_hash)
     if cached is None:
         return web.json_response({"exists": False})
     return web.json_response({"exists": True, "data": cached})
@@ -342,16 +476,22 @@ async def hash_status_civitai_diffusion_info(request):
 
 async def _classes_handler(request, category: str):
     """Per-file base model class (e.g. "Flux.1 D", "SDXL 1.0") for a category,
-    from the disk cache (no internet). Files without cached metadata report
-    "unknown". Hashes come from the disk-persisted hash map, so this is fast
-    after the first run."""
+    from the disk cache of the requested source (no internet). Files without
+    cached metadata report "unknown". Hashes come from the disk-persisted hash
+    map, so this is fast after the first run."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    source = _parse_source(body) or "civitai"
+    cm = _manager_for(source)
     files = []
     for name in folder_paths.get_filename_list(category):
         base = "unknown"
         try:
             path = folder_paths.get_full_path_or_raise(category, name)
             file_hash = await compute_file_hash(path)
-            cached = cache_manager.read_cache(file_hash)
+            cached = cm.read_cache(file_hash)
             base = (cached or {}).get("baseModel") or "unknown"
         except Exception:
             pass
@@ -409,16 +549,29 @@ async def fetch_civitai_text_encoder_info(request):
     return await _fetch_handler(request, "text_encoders", "clip_name")
 
 
+def _match_source(request) -> str | None:
+    """Validated {source} path segment of /kai/{source}/... routes."""
+    source = request.match_info.get("source", "civitai")
+    return source if source in SOURCES else None
+
+
 async def get_cache(request):
+    source = _match_source(request)
+    if source is None:
+        return web.json_response({"error": "Invalid source"}, status=400)
     hash_val = request.match_info["hash"]
-    cached = cache_manager.read_cache(hash_val)
+    cached = _manager_for(source).read_cache(hash_val)
     if cached is None:
         return web.json_response({"exists": False}, status=404)
     return web.json_response({"exists": True, "data": cached})
 
 
 async def get_image(request):
-    """Serve a cached preview image securely."""
+    """Serve a cached preview image securely (from the source's cache dir)."""
+    source = _match_source(request)
+    if source is None:
+        return web.json_response({"error": "Invalid source"}, status=400)
+    cm = _manager_for(source)
     hash_val = request.match_info["hash"]
     try:
         index = int(request.match_info["index"])
@@ -431,13 +584,13 @@ async def get_image(request):
 
     # Prefer the local_path recorded in the cache entry (videos may use a non-jpg extension)
     info = {}
-    cached = cache_manager.read_cache(hash_val)
+    cached = cm.read_cache(hash_val)
     if cached:
         imgs = cached.get("images", [])
         if 0 <= index < len(imgs):
             info = imgs[index]
-    image_path = info.get("local_path") or cache_manager.get_image_path(hash_val, index)
-    cache_dir = os.path.realpath(cache_manager.cache_dir)
+    image_path = info.get("local_path") or cm.get_image_path(hash_val, index)
+    cache_dir = os.path.realpath(cm.cache_dir)
     abs_image_path = os.path.realpath(image_path)
 
     # Security: ensure the resolved path is within the cache directory
@@ -474,5 +627,5 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
     PromptServer.instance.routes.post("/kai/civitai/text_encoder/peek")(peek_civitai_text_encoder_info)
     PromptServer.instance.routes.post("/kai/civitai/text_encoder/hash-status")(hash_status_civitai_text_encoder_info)
     PromptServer.instance.routes.post("/kai/civitai/text_encoder/classes")(classes_civitai_text_encoder_info)
-    PromptServer.instance.routes.get("/kai/civitai/cache/{hash}")(get_cache)
-    PromptServer.instance.routes.get("/kai/civitai/image/{hash}/{index}")(get_image)
+    PromptServer.instance.routes.get("/kai/{source}/cache/{hash}")(get_cache)
+    PromptServer.instance.routes.get("/kai/{source}/image/{hash}/{index}")(get_image)
