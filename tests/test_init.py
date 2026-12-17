@@ -10,6 +10,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from ComfyUI_KaiUtilities import (
     _normalize_civitai_response,
+    clear_civitai_diffusion_info,
+    clear_civitai_info,
+    clear_civitai_text_encoder_info,
+    clear_orphans,
     fetch_civitai_info,
     fetch_civitai_diffusion_info,
     fetch_civitai_text_encoder_info,
@@ -297,6 +301,173 @@ class TestFetchCivitaiTextEncoderInfo:
         assert response.status == 500
         body = json.loads(response.text)
         assert "Hash failed" in body["error"]
+
+
+class TestClearCivitaiInfo:
+    def test_missing_lora_name(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={})
+        response = _run_async(clear_civitai_info(mock_request))
+        assert response.status == 400
+        body = json.loads(response.text)
+        assert "Missing lora_name" in body["error"]
+
+    def test_invalid_lora_name(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"lora_name": "nonexistent.safetensors"})
+        with patch("folder_paths.get_filename_list", return_value=["valid_lora.safetensors"]):
+            response = _run_async(clear_civitai_info(mock_request))
+        assert response.status == 400
+        body = json.loads(response.text)
+        assert "Invalid lora_name" in body["error"]
+
+    def test_invalid_source(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"lora_name": "test.safetensors", "source": "scam"})
+        response = _run_async(clear_civitai_info(mock_request))
+        assert response.status == 400
+        body = json.loads(response.text)
+        assert "Invalid source" in body["error"]
+
+    def test_hash_failure(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"lora_name": "test.safetensors"})
+        with patch("folder_paths.get_filename_list", return_value=["test.safetensors"]):
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/test.safetensors"):
+                with patch("ComfyUI_KaiUtilities.compute_file_hash", side_effect=RuntimeError("hash failed")):
+                    response = _run_async(clear_civitai_info(mock_request))
+        assert response.status == 500
+        body = json.loads(response.text)
+        assert "Hash failed" in body["error"]
+
+    def _run_success(self, read_cache_return):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"lora_name": "test.safetensors"})
+        mock_cache = MagicMock()
+        mock_cache.cache_dir = "/nonexistent-cache-dir"
+        mock_cache.read_cache = MagicMock(return_value=read_cache_return)
+        with patch("folder_paths.get_filename_list", return_value=["test.safetensors"]):
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/test.safetensors"):
+                with patch("ComfyUI_KaiUtilities.compute_file_hash", new=AsyncMock(return_value="h" * 64)):
+                    with patch("ComfyUI_KaiUtilities.cache_manager", mock_cache):
+                        response = _run_async(clear_civitai_info(mock_request))
+        return response, mock_cache
+
+    def test_clear_existing_entry(self):
+        response, mock_cache = self._run_success({"hash": "h" * 64, "name": "Test"})
+        assert response.status == 200
+        body = json.loads(response.text)
+        assert body["success"] is True
+        assert body["cleared"] is True
+        assert body["hash"] == "h" * 64
+        mock_cache.clear_cache.assert_called_once_with("h" * 64)
+
+    def test_clear_missing_entry_still_succeeds(self):
+        response, mock_cache = self._run_success(None)
+        assert response.status == 200
+        body = json.loads(response.text)
+        assert body["success"] is True
+        assert body["cleared"] is False
+        mock_cache.clear_cache.assert_called_once_with("h" * 64)
+
+
+class TestClearCivitaiDiffusionInfo:
+    def test_resolves_path_in_diffusion_models_category(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"unet_name": "model.safetensors"})
+        with patch("folder_paths.get_filename_list", return_value=["model.safetensors"]) as mock_list:
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/model.safetensors") as mock_path:
+                with patch("ComfyUI_KaiUtilities.compute_file_hash", side_effect=RuntimeError("hash failed")):
+                    response = _run_async(clear_civitai_diffusion_info(mock_request))
+        mock_list.assert_called_once_with("diffusion_models")
+        mock_path.assert_called_once_with("diffusion_models", "model.safetensors")
+        assert response.status == 500
+
+
+class TestClearCivitaiTextEncoderInfo:
+    def test_resolves_path_in_text_encoders_category(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"clip_name": "clip_l.safetensors"})
+        with patch("folder_paths.get_filename_list", return_value=["clip_l.safetensors"]) as mock_list:
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/clip_l.safetensors") as mock_path:
+                with patch("ComfyUI_KaiUtilities.compute_file_hash", side_effect=RuntimeError("hash failed")):
+                    response = _run_async(clear_civitai_text_encoder_info(mock_request))
+        mock_list.assert_called_once_with("text_encoders")
+        mock_path.assert_called_once_with("text_encoders", "clip_l.safetensors")
+        assert response.status == 500
+
+
+class TestClearOrphansHandler:
+    def _request(self, body):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value=body)
+        return mock_request
+
+    def _patch_env(self, lists, hash_value="h" * 64, pruned=0):
+        """Patch folder_paths + hashing + pruning + both cache managers.
+        Returns an ExitStack (enter with `with`) plus the two cache mocks."""
+        import contextlib
+        stack = contextlib.ExitStack()
+        civ_mgr = MagicMock()
+        civ_mgr.clear_orphans = MagicMock(return_value=1)
+        hf_mgr = MagicMock()
+        hf_mgr.clear_orphans = MagicMock(return_value=2)
+        stack.enter_context(patch("folder_paths.get_filename_list", side_effect=lambda c: lists.get(c, [])))
+        stack.enter_context(patch("folder_paths.get_full_path_or_raise", side_effect=lambda c, n: f"/fake/{c}/{n}"))
+        stack.enter_context(patch("ComfyUI_KaiUtilities.compute_file_hash", new=AsyncMock(return_value=hash_value)))
+        stack.enter_context(patch("ComfyUI_KaiUtilities.prune_disk_hashes", return_value=pruned))
+        stack.enter_context(patch("ComfyUI_KaiUtilities.cache_manager", civ_mgr))
+        stack.enter_context(patch("ComfyUI_KaiUtilities.get_cache_manager", return_value=hf_mgr))
+        return stack, civ_mgr, hf_mgr
+
+    def test_invalid_source(self):
+        response = _run_async(clear_orphans(self._request({"source": "nope"})))
+        assert response.status == 400
+        assert "Invalid source" in json.loads(response.text)["error"]
+
+    def test_cleans_all_sources_by_default(self):
+        lists = {"loras": ["a.safetensors", "b.safetensors"], "diffusion_models": ["u.safetensors"], "text_encoders": []}
+        stack, civ_mgr, hf_mgr = self._patch_env(lists, pruned=3)
+        with stack:
+            response = _run_async(clear_orphans(self._request({})))
+        assert response.status == 200
+        body = json.loads(response.text)
+        assert body["success"] is True
+        assert body["scanned_files"] == 3
+        assert body["valid_hashes"] == 1  # all mocked to the same hash
+        assert body["removed"] == {"civitai": 1, "huggingface": 2}
+        assert body["hashes_pruned"] == 3
+        civ_mgr.clear_orphans.assert_called_once_with({"h" * 64})
+        hf_mgr.clear_orphans.assert_called_once_with({"h" * 64})
+
+    def test_source_limits_cleanup_to_one_cache(self):
+        lists = {"loras": ["a.safetensors"], "diffusion_models": [], "text_encoders": []}
+        stack, civ_mgr, hf_mgr = self._patch_env(lists)
+        with stack:
+            response = _run_async(clear_orphans(self._request({"source": "huggingface"})))
+        assert response.status == 200
+        body = json.loads(response.text)
+        assert body["removed"] == {"huggingface": 2}
+        civ_mgr.clear_orphans.assert_not_called()
+        hf_mgr.clear_orphans.assert_called_once()
+
+    def test_hash_failures_are_skipped(self):
+        lists = {"loras": ["ok.safetensors", "bad.safetensors"], "diffusion_models": [], "text_encoders": []}
+        stack, civ_mgr, hf_mgr = self._patch_env(lists)
+        hashes = {"/fake/loras/ok.safetensors": "h" * 64}
+
+        async def fake_hash(path):
+            if path not in hashes:
+                raise OSError("gone")
+            return hashes[path]
+
+        with stack:
+            with patch("ComfyUI_KaiUtilities.compute_file_hash", new=fake_hash):
+                response = _run_async(clear_orphans(self._request({})))
+        assert response.status == 200
+        body = json.loads(response.text)
+        assert body["valid_hashes"] == 1
+        civ_mgr.clear_orphans.assert_called_once_with({"h" * 64})
 
 
 class TestGetCache:

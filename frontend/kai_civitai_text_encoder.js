@@ -8,6 +8,8 @@ registerCivitaiPanel({
     nodeName: "KaiCivitaiTextEncoderLoader",
     widgetName: "clip_name",
     fetchUrl: "/kai/civitai/text_encoder/fetch",
+    clearUrl: "/kai/civitai/text_encoder/clear",
+    orphansUrl: "/kai/clear-orphans",
     peekUrl: "/kai/civitai/text_encoder/peek",
     hashStatusUrl: "/kai/civitai/text_encoder/hash-status",
     classesUrl: "/kai/civitai/text_encoder/classes",

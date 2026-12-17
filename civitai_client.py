@@ -118,6 +118,32 @@ async def compute_file_hash(path: str) -> str:
     return await asyncio.to_thread(_hash_cached, path)
 
 
+def prune_disk_hashes() -> int:
+    """Remove hash-map entries whose file no longer exists or whose mtime changed
+    (a key is always looked up with the file's *current* mtime, so an old-mtime
+    key can never match again). Returns the number of entries removed."""
+    global _disk_hashes
+    with _disk_hashes_lock:
+        if _disk_hashes is None:
+            _disk_hashes = _load_disk_hashes()
+        removed = 0
+        for key in list(_disk_hashes.keys()):
+            # Keys are f"{path}:{mtime}" — split on the LAST colon (Windows drive letters)
+            path, _, mtime = key.rpartition(":")
+            stale = True
+            try:
+                stale = not path or os.path.getmtime(path) != float(mtime)
+            except (OSError, ValueError):
+                pass
+            if stale:
+                del _disk_hashes[key]
+                _hash_cache.pop(key, None)
+                removed += 1
+        if removed:
+            _save_disk_hashes(_disk_hashes)
+        return removed
+
+
 async def fetch_model_by_hash(file_hash: str) -> dict:
     """Fetch model metadata from Civitai API by SHA256 hash.
 

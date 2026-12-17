@@ -69,6 +69,34 @@ class CacheManager:
             except OSError:
                 pass
 
+    def clear_orphans(self, valid_hashes: set) -> int:
+        """Delete cache entries (metadata JSON + image dir) whose hash is not in
+        valid_hashes — i.e. no existing model file hashes to them anymore.
+        Returns the number of entries removed."""
+        removed_hashes: set = set()
+        try:
+            entries = os.listdir(self.cache_dir)
+        except OSError:
+            return 0
+        import shutil
+        for entry in entries:
+            path = os.path.join(self.cache_dir, entry)
+            if entry.endswith(".json"):
+                hash_val = entry[:-5]
+                if hash_val not in valid_hashes:
+                    try:
+                        os.remove(path)
+                        removed_hashes.add(hash_val)
+                    except OSError:
+                        pass
+            elif os.path.isdir(path) and entry not in valid_hashes:
+                try:
+                    shutil.rmtree(path)
+                    removed_hashes.add(entry)
+                except OSError:
+                    pass
+        return len(removed_hashes)
+
     def get_cache_for_file_sync(self, lora_path: str) -> dict | None:
         """Synchronous version for node execution (runs in worker thread).
 

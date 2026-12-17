@@ -7,7 +7,7 @@ import aiohttp
 import folder_paths
 from aiohttp import web
 
-from .civitai_client import compute_file_hash, download_image
+from .civitai_client import compute_file_hash, download_image, prune_disk_hashes
 from .cache_manager import SOURCES, cache_manager, get_cache_manager
 from .huggingface_client import HFNotFoundError
 
@@ -414,6 +414,39 @@ async def _fetch_handler(request, category: str, body_key: str):
     return web.json_response(result)
 
 
+async def _clear_handler(request, category: str, body_key: str):
+    """Delete the disk cache entry (metadata JSON + preview images) for one model
+    file, in the cache of the requested source (default civitai). The SHA256 stays
+    in cache/hashes.json, so the next fetch does not re-hash the file."""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"success": False, "error": "Invalid JSON"}, status=400)
+
+    source = _parse_source(body)
+    if source is None:
+        return web.json_response({"success": False, "error": "Invalid source (expected civitai or huggingface)"}, status=400)
+
+    file_name = body.get(body_key)
+    if not file_name:
+        return web.json_response({"success": False, "error": f"Missing {body_key}"}, status=400)
+
+    allowed = folder_paths.get_filename_list(category)
+    if file_name not in allowed:
+        return web.json_response({"success": False, "error": f"Invalid {body_key}"}, status=400)
+
+    try:
+        file_path = folder_paths.get_full_path_or_raise(category, file_name)
+        file_hash = await compute_file_hash(file_path)
+    except Exception as e:
+        return web.json_response({"success": False, "error": f"Hash failed: {_err_msg(e)}"}, status=500)
+
+    cm = _manager_for(source)
+    existed = cm.read_cache(file_hash) is not None or os.path.isdir(os.path.join(cm.cache_dir, file_hash))
+    cm.clear_cache(file_hash)
+    return web.json_response({"success": True, "cleared": existed, "hash": file_hash})
+
+
 async def _peek_handler(request, category: str, body_key: str):
     """Return cached metadata for a model file WITHOUT any internet call, so the
     frontend can show "Retrieving from cache" before a real fetch starts.
@@ -549,6 +582,77 @@ async def fetch_civitai_text_encoder_info(request):
     return await _fetch_handler(request, "text_encoders", "clip_name")
 
 
+async def clear_civitai_info(request):
+    """POST /kai/civitai/clear — body: {"lora_name": ...}"""
+    return await _clear_handler(request, "loras", "lora_name")
+
+
+async def clear_civitai_diffusion_info(request):
+    """POST /kai/civitai/diffusion/clear — body: {"unet_name": ...}"""
+    return await _clear_handler(request, "diffusion_models", "unet_name")
+
+
+async def clear_civitai_text_encoder_info(request):
+    """POST /kai/civitai/text_encoder/clear — body: {"clip_name": ...}"""
+    return await _clear_handler(request, "text_encoders", "clip_name")
+
+
+# Model categories the Kai panels can fetch metadata for — the only ones whose
+# hashes may appear in the disk cache.
+CACHE_CATEGORIES = ("loras", "diffusion_models", "text_encoders")
+
+
+async def _collect_valid_hashes() -> set:
+    """SHA256 of every existing model file in CACHE_CATEGORIES. Hash lookups hit
+    the disk hash map (path:mtime), so this is fast after the first run."""
+    async def _hash_one(category: str, name: str):
+        try:
+            path = folder_paths.get_full_path_or_raise(category, name)
+            return await compute_file_hash(path)
+        except Exception:
+            return None
+
+    tasks = [
+        _hash_one(category, name)
+        for category in CACHE_CATEGORIES
+        for name in folder_paths.get_filename_list(category)
+    ]
+    results = await asyncio.gather(*tasks)
+    return {h for h in results if h}
+
+
+async def clear_orphans(request):
+    """POST /kai/clear-orphans — body (optional): {"source": "civitai"|"huggingface"}.
+
+    Deletes cache entries (metadata JSON + preview images) whose hash matches no
+    existing model file, and prunes stale path:mtime keys from cache/hashes.json.
+    Without "source", every source cache is cleaned."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    source = body.get("source")
+    if source is not None and source not in SOURCES:
+        return web.json_response({"success": False, "error": "Invalid source (expected civitai or huggingface)"}, status=400)
+    sources = (source,) if source else SOURCES
+
+    valid_hashes = await _collect_valid_hashes()
+    hashes_pruned = await asyncio.to_thread(prune_disk_hashes)
+
+    removed = {}
+    for s in sources:
+        removed[s] = _manager_for(s).clear_orphans(valid_hashes)
+
+    return web.json_response({
+        "success": True,
+        "scanned_files": sum(len(folder_paths.get_filename_list(c)) for c in CACHE_CATEGORIES),
+        "valid_hashes": len(valid_hashes),
+        "removed": removed,
+        "hashes_pruned": hashes_pruned,
+    })
+
+
 def _match_source(request) -> str | None:
     """Validated {source} path segment of /kai/{source}/... routes."""
     source = request.match_info.get("source", "civitai")
@@ -624,6 +728,10 @@ if PromptServer is not None and getattr(PromptServer, "instance", None) is not N
     PromptServer.instance.routes.post("/kai/civitai/classes")(classes_civitai_info)
     PromptServer.instance.routes.post("/kai/civitai/diffusion/classes")(classes_civitai_diffusion_info)
     PromptServer.instance.routes.post("/kai/civitai/text_encoder/fetch")(fetch_civitai_text_encoder_info)
+    PromptServer.instance.routes.post("/kai/civitai/clear")(clear_civitai_info)
+    PromptServer.instance.routes.post("/kai/civitai/diffusion/clear")(clear_civitai_diffusion_info)
+    PromptServer.instance.routes.post("/kai/civitai/text_encoder/clear")(clear_civitai_text_encoder_info)
+    PromptServer.instance.routes.post("/kai/clear-orphans")(clear_orphans)
     PromptServer.instance.routes.post("/kai/civitai/text_encoder/peek")(peek_civitai_text_encoder_info)
     PromptServer.instance.routes.post("/kai/civitai/text_encoder/hash-status")(hash_status_civitai_text_encoder_info)
     PromptServer.instance.routes.post("/kai/civitai/text_encoder/classes")(classes_civitai_text_encoder_info)

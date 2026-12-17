@@ -6,6 +6,8 @@ registerCivitaiPanel({
     nodeName: "KaiCivitaiLoRALoader",
     widgetName: "lora_name",
     fetchUrl: "/kai/civitai/fetch",
+    clearUrl: "/kai/civitai/clear",
+    orphansUrl: "/kai/clear-orphans",
     peekUrl: "/kai/civitai/peek",
     hashStatusUrl: "/kai/civitai/hash-status",
     classesUrl: "/kai/civitai/classes",

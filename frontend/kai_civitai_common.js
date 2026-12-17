@@ -91,10 +91,15 @@ export function registerCivitaiPanel(opts) {
             const afToggle = this.widgets?.find(w => w.name === "auto-fetch on switch");
             if (afToggle) this.civitai_autoFetch = !!afToggle.value;
             updateButtonLabel(this);
-            // Auto-display from disk cache on load; never auto-fetch from the internet.
             // Deferred: onConfigure can fire before onNodeCreated, when widgets
-            // may not exist yet.
-            if (!this.civitai_cache) setTimeout(() => autoLoadCache(this, opts), 0);
+            // may not exist yet. Re-align the derived state with the restored
+            // widget values first (the core restores widget values by direct
+            // assignment, without firing their callbacks), then auto-display
+            // the disk cache on load; never auto-fetch from the internet.
+            setTimeout(() => {
+                reapplySavedState(this, opts);
+                if (!this.civitai_cache) autoLoadCache(this, opts);
+            }, 0);
             if (this.civitai_domWidget) updatePreviewContent(this);
         };
 
@@ -148,6 +153,20 @@ function addCivitaiWidgets(node, opts) {
     // Fetch / Refresh button
     node.civitai_button = node.addWidget("button", "fetch", "Fetch Civitai Info", () => {
         doFetch(node, node.civitai_cache !== null, opts);
+    }, { serialize: false });
+
+    // Clear cache button: wipes the disk cache entry (metadata JSON + preview
+    // images) of the selected model for the active source. The SHA256 stays in
+    // cache/hashes.json, so the next fetch does not re-hash the file.
+    node.civitai_clearBtn = node.addWidget("button", "clear_cache", "Clear cache", () => {
+        doClear(node, opts);
+    }, { serialize: false });
+
+    // Clear orphan cache button: global — deletes cache entries (all sources) whose
+    // hash matches no existing model file, and prunes dead path:mtime keys from
+    // cache/hashes.json. Needed after deleting/moving model files.
+    node.civitai_orphansBtn = node.addWidget("button", "clear_orphans", "Clear orphan cache", () => {
+        doClearOrphans(node, opts);
     }, { serialize: false });
 
     // Metadata source selector (Civitai / Hugging Face), persisted globally.
@@ -208,6 +227,10 @@ function addCivitaiWidgets(node, opts) {
                 else autoLoadCache(node, opts);
             }
         };
+        // Watch the model list itself: on workflow reload the full list is
+        // assigned asynchronously (after onConfigure), which would bypass
+        // applyClassFilter — re-apply the saved filter whenever a new list lands.
+        hookModelWidgetValues(node, modelWidget);
     }
 
     // DOM widget for triggers + preview (uses addDOMWidget – works in V1 + Vue V2)
@@ -917,6 +940,96 @@ function navigateCarousel(node, dir) {
     updatePreviewContent(node);
 }
 
+// Re-align the node's derived state with the widget values restored from the
+// workflow. The core restores widget values by direct assignment, without
+// firing widget callbacks, so everything derived from a widget (class filter,
+// metadata source, auto-fetch, last model) must be re-applied explicitly to
+// keep the saved params and the node UI in sync.
+function reapplySavedState(node, opts, attempt) {
+    attempt = attempt || 0;
+    if (!node.widgets?.length) {
+        if (attempt < 8) setTimeout(() => reapplySavedState(node, opts, attempt + 1), 250);
+        return;
+    }
+    const modelWidget = node.widgets.find(w => w.name === opts.widgetName);
+    if (modelWidget) {
+        hookModelWidgetValues(node, modelWidget);
+        if (modelWidget.value && !node.civitai_lastModel) node.civitai_lastModel = modelWidget.value;
+    }
+    // Class filter: loadClassFilter re-reads the restored combo value and
+    // re-applies it to the model list (class payload is memoized per source).
+    const cw = node.civitai_classWidget || node.widgets.find(w => w.name === "class_filter");
+    if (cw) loadClassFilter(node, opts);
+    // Metadata source: the per-node combo (serialized in the workflow) wins
+    // over the global localStorage default.
+    const sw = node.widgets.find(w => w.name === "source");
+    if (sw?.value) {
+        const src = sw.value === SOURCES.huggingface ? "huggingface" : "civitai";
+        if (src !== node.civitai_source) {
+            node.civitai_source = src;
+            try { localStorage.setItem(SOURCE_LS_KEY, src); } catch (e) { /* private mode */ }
+        }
+    }
+    // Auto-fetch toggle
+    const af = node.widgets.find(w => w.name === "auto-fetch on switch");
+    if (af) node.civitai_autoFetch = !!af.value;
+}
+
+// Watch the model combo's values: on workflow reload the full model list is
+// assigned asynchronously (after onConfigure), a plain assignment that would
+// bypass applyClassFilter. Re-apply the active filter whenever a new list
+// lands, and keep the unfiltered universe fresh while no filter is active.
+function hookModelWidgetValues(node, modelWidget) {
+    if (!modelWidget || modelWidget._kaiValuesHooked) return;
+    try {
+        modelWidget._kaiValuesHooked = true;
+        const hookOptions = (options) => {
+            if (!options || options._kaiValuesHooked) return;
+            try {
+                let current = options.values;
+                Object.defineProperty(options, "_kaiValuesHooked", { value: true, configurable: true });
+                Object.defineProperty(options, "values", {
+                    configurable: true,
+                    enumerable: true,
+                    get() { return current; },
+                    set(v) {
+                        current = v;
+                        onModelValuesSet(node, v);
+                    },
+                });
+            } catch (e) { /* non-configurable options — filter just won't re-apply on list swap */ }
+        };
+        hookOptions(modelWidget.options);
+        // If the frontend swaps the whole options object, hook the new one too
+        let currentOptions = modelWidget.options;
+        Object.defineProperty(modelWidget, "options", {
+            configurable: true,
+            get() { return currentOptions; },
+            set(v) {
+                currentOptions = v;
+                hookOptions(v);
+                onModelValuesSet(node, v?.values);
+            },
+        });
+    } catch (e) { /* read-only widget — ignore */ }
+}
+
+function onModelValuesSet(node, values) {
+    if (node.civitai_applyingFilter) return;
+    const list = (values || []).filter(x => typeof x === "string" && x);
+    if (!list.length) return;
+    const f = node.civitai_classFilter;
+    const known = node.civitai_allModelValues || [];
+    if (!f || f === "All classes") {
+        if (list.length >= known.length) node.civitai_allModelValues = list;
+        return;
+    }
+    // A bigger list means the full list just arrived (workflow reload):
+    // expand the universe before filtering so we never filter a truncated list
+    if (list.length > known.length) node.civitai_allModelValues = list;
+    applyClassFilter(node);
+}
+
 // Class filter: fetch per-file base model classes once per endpoint, fill the
 // native combo, and filter the main model picker. "All classes" = default,
 // unchanged behaviour.
@@ -969,7 +1082,13 @@ function applyClassFilter(node) {
     const f = node.civitai_classFilter;
     const map = node.civitai_classMap || {};
     const filtered = (f && f !== "All classes") ? all.filter(n => (map[n] || "unknown") === f) : all;
-    w.options.values = filtered.length ? filtered : all;
+    // Guard the assignment: the hooked values setter must not re-enter applyClassFilter
+    node.civitai_applyingFilter = true;
+    try {
+        w.options.values = filtered.length ? filtered : all;
+    } finally {
+        node.civitai_applyingFilter = false;
+    }
     // If the current model no longer belongs to the selected class, auto-select
     // the first matching model (through the normal callback → panel auto-loads)
     const val = String(w.value ?? "");
@@ -1319,6 +1438,62 @@ async function doFetch(node, force, opts) {
             const t = node.civitai_statusEl?.textContent || "";
             if (t.startsWith("Fetching") || t.startsWith("Retrieving")) setFetchStatus(node, null);
         }
+    }
+}
+
+async function doClear(node, opts) {
+    const modelWidget = node.widgets.find(w => w.name === opts.widgetName);
+    if (!modelWidget?.value || !opts.clearUrl) return;
+    const requestedModel = modelWidget.value;
+    try {
+        const resp = await fetch(opts.clearUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(withSource(node, { [opts.fetchBodyKey]: requestedModel })),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.success) {
+            setFetchStatus(node, `Clear failed: ${data.error || `HTTP ${resp.status}`}`, { error: true });
+            return;
+        }
+        // Reset the panel only if the cleared model is still the selected one
+        if (node.widgets.find(w => w.name === opts.widgetName)?.value === requestedModel) {
+            node.civitai_cache = null;
+            node.civitai_image_index = 0;
+            node.civitai_nsfw_unblurred = {};
+            updateButtonLabel(node);
+            updatePreviewContent(node);
+        }
+        setFetchStatus(node, data.cleared ? "Cache cleared" : "No cache entry for this model");
+    } catch (e) {
+        setFetchStatus(node, `Clear failed: ${e.message || e}`, { error: true });
+    }
+}
+
+async function doClearOrphans(node, opts) {
+    if (!opts.orphansUrl) return;
+    setFetchStatus(node, "Scanning models and cache for orphans...", { sticky: true });
+    try {
+        const resp = await fetch(opts.orphansUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.success) {
+            // 405 = the running server has no POST route for this path (ComfyUI's
+            // static catch-all answers 405 instead of 404): backend is stale.
+            const hint = resp.status === 405 ? " — route not registered on the running server, restart ComfyUI (a UI reload is not enough)" : "";
+            setFetchStatus(node, `Clear orphans failed: ${data.error || `HTTP ${resp.status}`}${hint}`, { error: true });
+            return;
+        }
+        const parts = Object.entries(data.removed || {}).map(([s, n]) => `${s}: ${n}`);
+        const total = Object.values(data.removed || {}).reduce((a, b) => a + b, 0);
+        setFetchStatus(node, total || data.hashes_pruned
+            ? `Orphan cache cleared — ${parts.join(", ")}, hashes.json: ${data.hashes_pruned ?? 0} pruned (${data.valid_hashes ?? 0} existing models scanned)`
+            : `No orphans found (${data.valid_hashes ?? 0} existing models scanned)`);
+    } catch (e) {
+        setFetchStatus(node, `Clear orphans failed: ${e.message || e}`, { error: true });
     }
 }
 

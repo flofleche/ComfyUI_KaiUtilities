@@ -13,6 +13,7 @@ from ComfyUI_KaiUtilities import (
     _normalize_hf_response,
     _strip_yaml_frontmatter,
     classes_civitai_info,
+    clear_civitai_info,
     fetch_civitai_info,
     get_cache,
     get_image,
@@ -174,6 +175,30 @@ class TestSourceParam:
         mock_request.match_info = {"source": "evil", "hash": "a" * 64, "index": "0"}
         response = _run_async(get_image(mock_request))
         assert response.status == 400
+
+    def test_clear_uses_source_cache_manager(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"lora_name": "test.safetensors", "source": "huggingface"})
+        hf_manager = MagicMock()
+        hf_manager.cache_dir = "/nonexistent-cache-dir"
+        hf_manager.read_cache = MagicMock(return_value={"hash": "h" * 64, "source": "huggingface"})
+        with patch("folder_paths.get_filename_list", return_value=["test.safetensors"]):
+            with patch("folder_paths.get_full_path_or_raise", return_value="/fake/test.safetensors"):
+                with patch("ComfyUI_KaiUtilities.compute_file_hash", new=AsyncMock(return_value="h" * 64)):
+                    with patch("ComfyUI_KaiUtilities.get_cache_manager", return_value=hf_manager) as mock_get:
+                        response = _run_async(clear_civitai_info(mock_request))
+        assert response.status == 200
+        body = json.loads(response.text)
+        assert body["success"] is True and body["cleared"] is True
+        mock_get.assert_called_with("huggingface")
+        hf_manager.clear_cache.assert_called_once_with("h" * 64)
+
+    def test_clear_invalid_source(self):
+        mock_request = MagicMock()
+        mock_request.json = AsyncMock(return_value={"lora_name": "x.safetensors", "source": "nope"})
+        response = _run_async(clear_civitai_info(mock_request))
+        assert response.status == 400
+        assert "Invalid source" in json.loads(response.text)["error"]
 
 
 class TestDoFetchHf:

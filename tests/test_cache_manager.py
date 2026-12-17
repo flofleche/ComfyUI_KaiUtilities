@@ -155,3 +155,45 @@ class TestPerSourceManagers:
         bad_mgr.get_cache_for_file_sync = MagicMock(side_effect=RuntimeError("boom"))
         with patch.object(cm_mod, "get_cache_manager", return_value=bad_mgr):
             assert cm_mod.get_cache_for_file_any_source("/fake/x.safetensors") is None
+
+
+class TestClearOrphans:
+    @pytest.fixture
+    def manager(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yield CacheManager(tmpdir)
+
+    def _make_image_dir(self, manager, hash_val):
+        img_dir = os.path.join(manager.cache_dir, hash_val)
+        os.makedirs(img_dir, exist_ok=True)
+        with open(os.path.join(img_dir, "preview_0.jpg"), "w") as f:
+            f.write("fake image")
+        return img_dir
+
+    def test_removes_only_entries_not_in_valid_hashes(self, manager):
+        valid = "a" * 64
+        orphan_json = "b" * 64
+        orphan_dir = "c" * 64
+        manager.write_cache(valid, {"hash": valid})
+        valid_img_dir = self._make_image_dir(manager, valid)
+        manager.write_cache(orphan_json, {"hash": orphan_json})
+        orphan_img_dir = self._make_image_dir(manager, orphan_dir)
+
+        removed = manager.clear_orphans({valid})
+
+        assert removed == 2  # orphan json + orphan image dir, counted per hash
+        assert manager.read_cache(valid) is not None
+        assert os.path.isdir(valid_img_dir)
+        assert manager.read_cache(orphan_json) is None
+        assert not os.path.exists(orphan_img_dir)
+
+    def test_empty_valid_set_removes_everything(self, manager):
+        manager.write_cache("a" * 64, {"hash": "a" * 64})
+        self._make_image_dir(manager, "b" * 64)
+        assert manager.clear_orphans(set()) == 2
+        assert os.listdir(manager.cache_dir) == []
+
+    def test_missing_cache_dir_returns_zero(self, manager):
+        import cache_manager as cm_mod
+        with patch.object(cm_mod.os, "listdir", side_effect=OSError("no dir")):
+            assert manager.clear_orphans({"a" * 64}) == 0

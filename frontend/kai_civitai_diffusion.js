@@ -8,6 +8,8 @@ registerCivitaiPanel({
     nodeName: "KaiCivitaiDiffusionModelLoader",
     widgetName: "unet_name",
     fetchUrl: "/kai/civitai/diffusion/fetch",
+    clearUrl: "/kai/civitai/diffusion/clear",
+    orphansUrl: "/kai/clear-orphans",
     peekUrl: "/kai/civitai/diffusion/peek",
     hashStatusUrl: "/kai/civitai/diffusion/hash-status",
     classesUrl: "/kai/civitai/diffusion/classes",
